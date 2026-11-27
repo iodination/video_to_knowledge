@@ -1,0 +1,821 @@
+================================================================================
+Ollama 调用规范
+================================================================================
+说明：本文档定义 distiller.py 调用 Ollama 本地 LLM 服务的完整规范，
+      包括 API 接口、请求/响应格式、超时处理、重试机制、错误处理、
+      健康检查，供 distiller.py 和 distillation_service.py 开发直接参照。
+生成日期：2026-08-12
+
+================================================================================
+一、Ollama 服务概述
+================================================================================
+
+1.1 服务性质
+  - Ollama 是本地运行的 LLM 推理服务
+  - 无需网络连接，所有推理在本地完成
+  - 通过 HTTP REST API 提供服务
+
+1.2 默认配置
+
+  | 配置项      | 默认值                    | 说明                     |
+  |-------------|--------------------------|--------------------------|
+  | 服务地址    | http://localhost:11434   | Ollama 默认监听地址       |
+  | 默认模型    | qwen2:7b                  | 通义千问 7B 模型          |
+  | 备选模型    | llama3.1:8b               | Llama 3.1 8B 模型         |
+  | 请求超时    | 60 秒                     | 单次推理请求超时           |
+  | 重试次数    | 1 次                      | 失败后自动重试 1 次        |
+  | 重试间隔    | 2 秒                      | 重试前等待时间             |
+
+1.3 配置项位置（config.py）
+
+  # Ollama 配置
+  OLLAMA_URL = "http://localhost:11434"
+  OLLAMA_MODEL = "qwen2:7b"
+  OLLAMA_TIMEOUT = 60          # 秒
+  OLLAMA_MAX_RETRIES = 1       # 自动重试次数
+  OLLAMA_RETRY_DELAY = 2       # 重试间隔（秒）
+  OLLAMA_TEMPERATURE = 0.3     # 温度参数（偏低，保证输出稳定）
+  OLLAMA_NUM_PREDICT = 2048    # 最大生成 token 数
+
+================================================================================
+二、Ollama API 接口规范
+================================================================================
+
+2.1 生成接口（/api/generate）
+
+  本项目使用 /api/generate 接口进行文本蒸馏。
+
+  请求:
+    POST http://localhost:11434/api/generate
+    Content-Type: application/json
+
+    {
+      "model": "qwen2:7b",
+      "prompt": "你是一个专业的内容分析师...\n\n以下是待分析的文本：\n{text}",
+      "stream": false,
+      "options": {
+        "temperature": 0.3,
+        "num_predict": 2048
+      }
+    }
+
+  参数说明:
+    model:       模型名称（必须与 ollama pull 下载的名称一致）
+    prompt:      完整提示词（包含系统指令 + 待分析文本）
+    stream:      false（非流式，等待完整响应）
+    options.temperature:  温度（0~1，越低输出越确定）
+    options.num_predict:  最大生成 token 数
+
+  响应:
+    {
+      "model": "qwen2:7b",
+      "created_at": "2026-08-12T10:30:00Z",
+      "response": "本视频介绍了Python异步编程的核心概念\n\n核心观点：...",
+      "done": true,
+      "context": [123, 456, ...],
+      "total_duration": 5000000000,
+      "load_duration": 1000000000,
+      "prompt_eval_count": 150,
+      "eval_count": 300,
+      "eval_duration": 4000000000
+    }
+
+  关键字段:
+    response:       LLM 生成的完整文本（蒸馏结果）
+    done:           是否生成完成（true=正常完成）
+    eval_count:     生成 token 数（用于性能监控）
+
+2.2 聊天接口（/api/chat，备选）
+
+  如需使用 system + user 角色分离，可使用 /api/chat:
+
+  请求:
+    POST http://localhost:11434/api/chat
+    Content-Type: application/json
+
+    {
+      "model": "qwen2:7b",
+      "messages": [
+        {"role": "system", "content": "你是一个专业的内容分析师..."},
+        {"role": "user", "content": "以下是待分析的文本：\n{text}"}
+      ],
+      "stream": false,
+      "options": {
+        "temperature": 0.3,
+        "num_predict": 2048
+      }
+    }
+
+  响应:
+    {
+      "model": "qwen2:7b",
+      "created_at": "2026-08-12T10:30:00Z",
+      "message": {
+        "role": "assistant",
+        "content": "本视频介绍了Python异步编程的核心概念\n\n核心观点：..."
+      },
+      "done": true,
+      "eval_count": 300,
+      "eval_duration": 4000000000
+    }
+
+  选型说明:
+  - 本项目推荐使用 /api/generate（接口简单，prompt 拼接灵活）
+  - /api/chat 作为备选（角色分离更清晰，但 prompt 模板需拆分）
+
+2.3 模型列表接口（/api/tags）
+
+  用于健康检查，确认 Ollama 服务可用且模型已下载。
+
+  请求:
+    GET http://localhost:11434/api/tags
+
+  响应:
+    {
+      "models": [
+        {
+          "name": "qwen2:7b",
+          "model": "qwen2:7b",
+          "size": 4400000000,
+          "digest": "sha256:...",
+          "modified_at": "2026-08-01T00:00:00Z"
+        }
+      ]
+    }
+
+================================================================================
+三、distiller.py 调用实现
+================================================================================
+
+3.1 模块结构
+
+  scripts/distiller.py:
+
+    import requests
+    import json
+    import logging
+    from typing import Dict, Any
+
+    logger = logging.getLogger(__name__)
+
+    # Ollama 配置（从环境变量或 config.py 读取，此处为默认值）
+    OLLAMA_URL = "http://localhost:11434"
+    OLLAMA_MODEL = "qwen2:7b"
+    OLLAMA_TIMEOUT = 60
+    OLLAMA_MAX_RETRIES = 1
+    OLLAMA_RETRY_DELAY = 2
+    OLLAMA_TEMPERATURE = 0.3
+    OLLAMA_NUM_PREDICT = 2048
+
+3.2 核心函数
+
+    def distill(text: str, prompt: str) -> Dict[str, Any]:
+        """
+        调用 Ollama 进行文本蒸馏
+
+        参数:
+            text:   单个 corrected.txt 的完整内容
+            prompt: 给 LLM 的要求性提示词（包含蒸馏维度和格式要求）
+
+        返回:
+            {
+                "success": True/False,
+                "summary": "极简概括（一句话，不超过30字）",
+                "full_text": "LLM返回的完整蒸馏结果",
+                "prompt": "本次使用的提示词（回显）",
+                "error": "错误信息（仅当 success=False 时存在）"
+            }
+
+        职责边界:
+            - 仅负责调用 LLM 并返回结构化结果
+            - 不负责文件读写
+            - 不关心编号或文件路径
+        """
+        # 拼接完整 prompt（提示词模板 + 待分析文本）
+        full_prompt = f"{prompt}\n\n以下是待分析的文本：\n{text}"
+
+        # 调用 Ollama API（带重试）
+        result = _call_ollama_with_retry(full_prompt)
+
+        if not result["success"]:
+            return result
+
+        # 解析 LLM 输出，提取 summary
+        response_text = result["response"]
+        summary, full_text = _parse_response(response_text)
+
+        return {
+            "success": True,
+            "summary": summary,
+            "full_text": full_text,
+            "prompt": prompt,
+        }
+
+3.3 Ollama API 调用（带重试）
+
+    import time
+
+    def _call_ollama_with_retry(prompt: str) -> Dict[str, Any]:
+        """
+        调用 Ollama /api/generate，失败自动重试
+        """
+        last_error = None
+
+        for attempt in range(OLLAMA_MAX_RETRIES + 1):
+            try:
+                result = _call_ollama(prompt)
+                if result["success"]:
+                    return result
+                last_error = result.get("error", "未知错误")
+                logger.warning(f"Ollama 调用失败 (尝试 {attempt + 1}): {last_error}")
+
+            except Exception as e:
+                last_error = str(e)
+                logger.warning(f"Ollama 调用异常 (尝试 {attempt + 1}): {e}")
+
+            # 非最后一次尝试，等待后重试
+            if attempt < OLLAMA_MAX_RETRIES:
+                time.sleep(OLLAMA_RETRY_DELAY)
+
+        return {
+            "success": False,
+            "error": f"重试 {OLLAMA_MAX_RETRIES + 1} 次后仍失败: {last_error}"
+        }
+
+3.4 单次调用
+
+    import requests
+
+    def _call_ollama(prompt: str) -> Dict[str, Any]:
+        """
+        单次调用 Ollama /api/generate
+        """
+        payload = {
+            "model": OLLAMA_MODEL,
+            "prompt": prompt,
+            "stream": False,
+            "options": {
+                "temperature": OLLAMA_TEMPERATURE,
+                "num_predict": OLLAMA_NUM_PREDICT,
+            }
+        }
+
+        try:
+            resp = requests.post(
+                f"{OLLAMA_URL}/api/generate",
+                json=payload,
+                timeout=OLLAMA_TIMEOUT
+            )
+
+            if resp.status_code != 200:
+                return {
+                    "success": False,
+                    "error": f"HTTP {resp.status_code}: {resp.text[:200]}"
+                }
+
+            data = resp.json()
+
+            if not data.get("done", False):
+                return {
+                    "success": False,
+                    "error": "Ollama 返回 done=false，生成未完成"
+                }
+
+            response_text = data.get("response", "").strip()
+
+            if not response_text:
+                return {
+                    "success": False,
+                    "error": "Ollama 返回空响应"
+                }
+
+            return {
+                "success": True,
+                "response": response_text,
+                "eval_count": data.get("eval_count", 0),
+                "total_duration": data.get("total_duration", 0)
+            }
+
+        except requests.exceptions.Timeout:
+            return {
+                "success": False,
+                "error": f"Ollama 调用超时（{OLLAMA_TIMEOUT}秒）"
+            }
+        except requests.exceptions.ConnectionError:
+            return {
+                "success": False,
+                "error": "无法连接 Ollama 服务，请确认服务已启动"
+            }
+        except json.JSONDecodeError:
+            return {
+                "success": False,
+                "error": "Ollama 返回的 JSON 格式异常"
+            }
+        except Exception as e:
+            return {
+                "success": False,
+                "error": f"未知错误: {e}"
+            }
+
+3.5 响应解析
+
+    def _parse_response(response_text: str) -> tuple:
+        """
+        解析 LLM 返回文本，提取 summary 和 full_text
+
+        返回: (summary, full_text)
+          - summary: 第一行文本（极简概括，不超过30字）
+          - full_text: 完整蒸馏结果（含 summary 行）
+        """
+        lines = response_text.strip().split("\n")
+
+        # 第一行作为 summary
+        summary = lines[0].strip() if lines else ""
+
+        # 超过30字时截断（不强制，仅尽量满足要求）
+        if len(summary) > 30:
+            summary = summary[:27] + "..."
+
+        # full_text 包含完整内容（summary 行 + 后续维度内容）
+        full_text = response_text.strip()
+
+        return summary, full_text
+
+================================================================================
+四、提示词模板规范
+================================================================================
+
+4.1 默认提示词模板
+
+    PROMPT_TEMPLATE = """你是一个专业的内容分析师。请对以下文本进行深度信息提取。
+
+请按以下维度进行分析：
+1. 核心观点：该内容的核心结论或主要论点
+2. 方法论/操作步骤：具体的执行方法或流程步骤
+3. 金句语录：值得摘录的精彩表述
+4. 行动号召：引导听众/观众做什么
+
+输出格式要求：
+- 第一行：用一句话（不超过30字）概括全文
+- 后续内容：按维度逐一输出，每个维度前用"维度名称："作为标识
+- 各维度内容之间用空行分隔
+
+以下是待分析的文本：
+{text}"""
+
+4.2 模板变量
+
+  | 变量名   | 替换内容                    | 替换时机           |
+  |----------|----------------------------|--------------------|
+  | {text}   | corrected.txt 的完整内容    | distillation_service 调用前 |
+
+  替换方式: prompt = PROMPT_TEMPLATE.replace("{text}", corrected_text)
+  注意: corrected_text 中若包含 {text} 字面量，不会造成问题（仅替换一次）
+
+4.3 提示词构造流程
+
+  在 distillation_service.py 中:
+
+    def construct_prompt(folder_id: str) -> str:
+        """构造蒸馏提示词"""
+        corrected_path = os.path.join(root_dir, folder_id, "corrected.txt")
+        with open(corrected_path, "r", encoding="utf-8") as f:
+            text = f.read()
+        prompt = PROMPT_TEMPLATE.replace("{text}", text)
+        return prompt
+
+  在 distiller.py 中:
+
+    def distill(text: str, prompt: str) -> Dict[str, Any]:
+        # prompt 是不含 {text} 的模板（调用方已替换）
+        # 或 prompt 是模板，text 是待分析内容（两种约定均可）
+        
+        # 约定: distillation_service 传入的 prompt 已完成模板替换
+        #       distiller.py 直接用 prompt 作为完整提示词
+        full_prompt = prompt  # 已包含 text
+        # 或者如果传入的是模板:
+        # full_prompt = prompt.replace("{text}", text)
+
+4.4 提示词展示
+
+  前端蒸馏界面展示的提示词:
+  - 展示 PROMPT_TEMPLATE（未替换 {text} 的原始模板）
+  - 用户只读查看，不可编辑
+  - 展示时 {text} 处显示为 "（待分析文本将自动插入此处）"
+
+================================================================================
+五、调用链路
+================================================================================
+
+5.1 完整调用链
+
+  前端
+    │ POST /api/distillation/start {folder_ids: ["000003", "000004"]}
+    ▼
+  Flask 后端 (distillation_service.py)
+    │ 1. 校验 distiller.py 是否存在
+    │ 2. 校验存放目录是否可写
+    │ 3. 启动蒸馏工作线程 (T5)
+    ▼
+  蒸馏工作线程 (T5)
+    │ 遍历 folder_ids:
+    │   a. 读取 corrected.txt
+    │   b. 构造 prompt（模板替换）
+    │   c. state 3→7 (蒸馏中)
+    │   d. 调用 distiller.distill(text, prompt)
+    ▼
+  distiller.py
+    │ 1. 拼接 full_prompt
+    │ 2. 调用 _call_ollama_with_retry(full_prompt)
+    │ 3. _call_ollama → POST http://localhost:11434/api/generate
+    ▼
+  Ollama 服务
+    │ 模型推理 (qwen2:7b)
+    │ 返回 JSON {response: "...", done: true}
+    ▼
+  distiller.py
+    │ 1. 解析响应 (_parse_response)
+    │ 2. 返回 {success, summary, full_text, prompt}
+    ▼
+  蒸馏工作线程 (T5)
+    │ 1. 写入蒸馏结果文件 ({folder_id}.txt)
+    │ 2. state 7→4 (已蒸馏) 或 state 7→8 (失败)
+    │ 3. 更新进度
+    ▼
+  前端 (轮询获取进度)
+    │ 显示蒸馏结果 / 失败提示
+
+5.2 调用方式选择
+
+  方式 A: importlib（推荐）
+
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("distiller", "scripts/distiller.py")
+    distiller_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(distiller_module)
+    
+    result = distiller_module.distill(text, prompt)
+
+    优点:
+    - 直接调用 Python 函数，无进程创建开销
+    - 返回值为 Python 字典，无需序列化
+    - 异常可直接捕获
+
+    缺点:
+    - distiller.py 中的异常可能影响主进程
+    - 模块加载后无法热更新（需重启 Flask）
+
+  方式 B: subprocess
+
+    import subprocess, json
+    result = subprocess.run(
+        ["python", "scripts/distiller.py"],
+        input=json.dumps({"text": text, "prompt": prompt}),
+        capture_output=True, text=True, timeout=120
+    )
+    output = json.loads(result.stdout)
+
+    优点:
+    - 进程隔离，崩溃不影响主进程
+    - 可设置独立的超时和资源限制
+
+    缺点:
+    - 进程创建开销
+    - 需通过 stdin/stdout 传参和返回（JSON 序列化）
+    - 错误处理更复杂
+
+  推荐方案: 使用 importlib（方式 A），distiller.py 内部做好异常捕获
+
+================================================================================
+六、健康检查
+================================================================================
+
+6.1 检查时机
+
+  - 系统启动时自动检查
+  - 前端每 30 秒轮询 /api/health
+  - 蒸馏操作前自动检查
+
+6.2 检查实现
+
+    def check_ollama() -> Dict[str, Any]:
+        """
+        检查 Ollama 服务可用性
+        """
+        try:
+            resp = requests.get(
+                f"{OLLAMA_URL}/api/tags",
+                timeout=5  # 健康检查超时 5 秒（比推理超时短）
+            )
+            if resp.status_code != 200:
+                return {"available": False, "error": f"HTTP {resp.status_code}"}
+
+            data = resp.json()
+            models = [m["name"] for m in data.get("models", [])]
+
+            # 检查目标模型是否已下载
+            model_available = OLLAMA_MODEL in models
+
+            return {
+                "available": True,
+                "models": models,
+                "target_model": OLLAMA_MODEL,
+                "model_available": model_available
+            }
+
+        except requests.exceptions.ConnectionError:
+            return {
+                "available": False,
+                "error": "Ollama 服务未启动，请运行 ollama serve"
+            }
+        except requests.exceptions.Timeout:
+            return {
+                "available": False,
+                "error": "Ollama 响应超时"
+            }
+        except Exception as e:
+            return {
+                "available": False,
+                "error": str(e)
+            }
+
+6.3 健康检查响应格式
+
+    // GET /api/health 返回
+    {
+      "ollama": {
+        "available": true,
+        "models": ["qwen2:7b", "llama3.1:8b"],
+        "target_model": "qwen2:7b",
+        "model_available": true
+      }
+    }
+
+    // Ollama 不可用时
+    {
+      "ollama": {
+        "available": false,
+        "error": "Ollama 服务未启动，请运行 ollama serve"
+      }
+    }
+
+    // 模型未下载时
+    {
+      "ollama": {
+        "available": true,
+        "models": [],
+        "target_model": "qwen2:7b",
+        "model_available": false
+      }
+    }
+
+6.4 模型未下载时的处理
+
+  - 前端日志提示: "Ollama 模型 qwen2:7b 未下载"
+  - 前端提供"下载模型"按钮
+  - 点击后后端执行: ollama pull qwen2:7b
+  - 下载进度通过轮询 /api/health 中的模型列表变化反映
+
+    def pull_model(model_name: str) -> Dict[str, Any]:
+        """
+        拉取 Ollama 模型（异步执行）
+        """
+        try:
+            subprocess.Popen(
+                ["ollama", "pull", model_name],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE
+            )
+            return {"success": True, "message": f"正在下载模型 {model_name}"}
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
+================================================================================
+七、错误处理规范
+================================================================================
+
+7.1 错误分类与处理
+
+  | 错误类型             | 检测方式                     | 处理方式                  |
+  |---------------------|------------------------------|--------------------------|
+  | Ollama 未启动        | ConnectionError              | 返回错误，提示启动服务     |
+  | 模型未下载           | /api/tags 中无目标模型        | 返回错误，提示下载模型     |
+  | 请求超时             | requests.Timeout             | 重试1次，仍失败返回错误    |
+  | HTTP 错误            | status_code != 200           | 记录状态码，返回错误       |
+  | JSON 解析失败        | JSONDecodeError              | 记录原始响应，返回错误     |
+  | 空响应               | response 字段为空            | 返回错误"LLM 返回空结果"   |
+  | done=false           | done 字段为 false            | 返回错误"生成未完成"       |
+  | 输出格式不符合预期   | _parse_response 解析失败      | 尽量解析，不阻断流程       |
+
+7.2 错误返回格式
+
+    # distiller.py 返回的错误格式
+    {
+        "success": False,
+        "summary": "",
+        "full_text": "",
+        "prompt": prompt,
+        "error": "无法连接 Ollama 服务，请确认服务已启动"
+    }
+
+7.3 蒸馏服务层的错误处理
+
+  distillation_service.py 调用 distiller.py 后:
+
+    result = distiller.distill(text, prompt)
+
+    if result["success"]:
+        # 写入蒸馏结果文件
+        # state 7→4
+    else:
+        # 重试一次
+        result_retry = distiller.distill(text, prompt)
+        if result_retry["success"]:
+            # 写入蒸馏结果文件
+            # state 7→4
+        else:
+            # state 7→8 (失败，原因: distill)
+            # 日志: f"蒸馏失败 {folder_id}: {result['error']}"
+            # 跳过，继续下一个片段
+
+7.4 连续失败处理
+
+  连续 3 次蒸馏失败（不区分具体原因）:
+  - 暂停蒸馏流程
+  - 日志: "⚠️ 连续3次蒸馏失败，流程已暂停。请检查 Ollama 服务后点击【继续蒸馏】"
+  - 等待用户点击【继续蒸馏】
+
+  常见连续失败原因:
+  - Ollama 服务崩溃或被关闭
+  - GPU 显存不足（模型加载失败）
+  - 输入文本过长导致 OOM
+  - 磁盘空间不足
+
+================================================================================
+八、性能规范
+================================================================================
+
+8.1 预期性能（参考值）
+
+  | 硬件配置                    | 模型       | 单片段蒸馏耗时 | 吞吐量      |
+  |-----------------------------|------------|---------------|-------------|
+  | CPU: i7-12700K              | qwen2:7b   | 15~30 秒      | ~120 片段/小时|
+  | GPU: RTX 3060 12GB          | qwen2:7b   | 3~8 秒        | ~500 片段/小时|
+  | GPU: RTX 4090 24GB          | qwen2:7b   | 1~3 秒        | ~1200 片段/小时|
+  | CPU: M1 Pro                 | qwen2:7b   | 10~20 秒      | ~180 片段/小时|
+
+  注意: 实际性能取决于输入文本长度、输出长度、硬件状态
+
+8.2 输入文本长度限制
+
+  - corrected.txt 建议不超过 5000 字（约 10 分钟音频的转录量）
+  - 超过 5000 字时，LLM 可能截断或超时
+  - 超长文本处理建议: 分段蒸馏后合并（当前版本不支持，预留扩展）
+
+8.3 输出 token 限制
+
+  - num_predict = 2048（约 1500~2000 中文字）
+  - 蒸馏结果通常在 500~1000 字以内，2048 token 足够
+  - 若输出被截断（done=true 但内容不完整），降低 temperature 或增加 num_predict
+
+8.4 并发控制
+
+  - 同一时刻仅一个蒸馏请求发送给 Ollama（蒸馏工作线程串行处理）
+  - 不支持并行蒸馏（Ollama 单模型推理已占用全部 GPU/CPU 资源）
+  - 如需并行蒸馏，需运行多个 Ollama 实例（非本项目范围）
+
+8.5 模型加载优化
+
+  - Ollama 首次调用某模型时会加载到内存/GPU，耗时 5~15 秒
+  - 后续调用复用已加载的模型，推理速度正常
+  - Ollama 默认 5 分钟无请求后卸载模型（keep_alive）
+  - 可通过 options.keep_alive 调整:
+
+    payload = {
+      "model": OLLAMA_MODEL,
+      "prompt": prompt,
+      "stream": False,
+      "options": {
+        "temperature": 0.3,
+        "num_predict": 2048,
+        "keep_alive": "30m"  # 30 分钟内不卸载模型
+      }
+    }
+
+================================================================================
+九、Ollama 安装与配置指南（供 README 参考）
+================================================================================
+
+9.1 安装 Ollama
+
+  Windows:
+    - 下载 Ollama Windows 安装包: https://ollama.com/download/windows
+    - 运行安装程序
+    - 安装后 Ollama 自动启动为后台服务
+
+  macOS:
+    - 下载 Ollama macOS 安装包: https://ollama.com/download/mac
+    - 拖入 Applications 目录
+    - 首次运行时自动启动服务
+
+  Linux:
+    curl -fsSL https://ollama.com/install.sh | sh
+
+9.2 下载模型
+
+    # 下载 qwen2:7b 模型（约 4.4GB）
+    ollama pull qwen2:7b
+
+    # 或下载 llama3.1:8b 模型（约 4.9GB）
+    ollama pull llama3.1:8b
+
+  下载时间取决于网络速度，首次下载后模型缓存在本地。
+
+9.3 启动/停止服务
+
+    # 启动服务（Windows/macOS 安装后自动启动）
+    ollama serve
+
+    # 停止服务
+    # Windows: 在系统托盘退出 Ollama
+    # macOS: 在菜单栏退出 Ollama
+    # Linux: kill ollama 进程
+
+9.4 验证服务
+
+    # 检查服务状态
+    curl http://localhost:11434/api/tags
+
+    # 预期输出:
+    # {"models":[{"name":"qwen2:7b",...}]}
+
+9.5 GPU 配置（可选）
+
+  - Ollama 自动检测 GPU（NVIDIA CUDA / Apple Metal）
+  - 无需手动配置，有 GPU 时自动使用
+  - 查看 GPU 使用: nvidia-smi（NVIDIA）或 活动监视器（macOS）
+
+================================================================================
+十、配置切换说明
+================================================================================
+
+10.1 切换模型
+
+  修改 config.py 中的 OLLAMA_MODEL:
+
+    # 使用 qwen2:7b（默认，中文优化）
+    OLLAMA_MODEL = "qwen2:7b"
+
+    # 使用 llama3.1:8b（英文优化）
+    OLLAMA_MODEL = "llama3.1:8b"
+
+    # 使用 qwen2:14b（更大模型，质量更高，速度更慢）
+    OLLAMA_MODEL = "qwen2:14b"
+
+  切换前需确保模型已下载: ollama pull {model_name}
+
+10.2 切换 Ollama 服务地址
+
+  默认本地运行，如需指向远程 Ollama 服务:
+
+    OLLAMA_URL = "http://192.168.1.100:11434"
+
+  注意: 远程调用增加网络延迟，且需确保远程 Ollama 允许外部访问
+
+10.3 调整生成参数
+
+    # 降低温度（输出更确定，适合结构化提取）
+    OLLAMA_TEMPERATURE = 0.1
+
+    # 提高温度（输出更丰富，适合创意蒸馏）
+    OLLAMA_TEMPERATURE = 0.7
+
+    # 增加最大输出长度
+    OLLAMA_NUM_PREDICT = 4096
+
+================================================================================
+十一、开发自测清单
+================================================================================
+
+  □ Ollama 服务地址可配置（config.py）
+  □ 模型名称可配置（config.py）
+  □ 调用超时可配置（默认 60 秒）
+  □ 使用 /api/generate 接口，stream=false
+  □ 请求包含 model, prompt, stream, options 参数
+  □ 响应解析检查 done 字段为 true
+  □ 响应解析检查 response 非空
+  □ 失败自动重试 1 次，间隔 2 秒
+  □ 重试仍失败返回 {success: false, error: "..."}
+  □ ConnectionError 返回明确的"服务未启动"错误
+  □ Timeout 返回明确的"调用超时"错误
+  □ _parse_response 从第一行提取 summary
+  □ summary 超过 30 字时截断
+  □ full_text 包含完整 LLM 输出
+  □ 健康检查通过 /api/tags 确认服务和模型可用性
+  □ 健康检查超时设为 5 秒（短于推理超时）
+  □ 模型未下载时提示用户执行 ollama pull
+  □ distiller.py 不负责文件读写，仅返回结构化结果
+  □ 蒸馏服务层调用 distiller.py 后正确处理成功/失败
+  □ 连续 3 次失败暂停流程，等待用户继续
+
+================================================================================

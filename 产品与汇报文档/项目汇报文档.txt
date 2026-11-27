@@ -1,0 +1,453 @@
+================================================================================
+抖音音频蒸馏助手 - 项目汇报文档
+================================================================================
+生成日期：2026-08-12
+文档类型：纯文本文档（.txt）
+
+================================================================================
+一、项目概述
+================================================================================
+
+本项目是一款纯本地、零抓取、全流程的音频内容处理工具。整体流程为：
+录制手机播放的音频（scrcpy）→ 语音转文字（faster-whisper）→ 人工纠正
+→ AI 信息蒸馏（Ollama）→ 生成结构化知识产物。
+
+系统严格依据当前文件夹下「原型文档」目录中的全部规范文档开发，包括：
+  - 项目完整架构与交互体系.txt
+  - 后端代码需求清单.txt
+  - 中间件需求清单.txt
+  - 前端技术规范.txt
+  - Ollama调用规范.txt
+  - state.txt格式规范.txt
+  - 录制分割数据流时序图.txt
+  - 线程模型图.txt
+  - 前端要求文件/ 下的各界面需求清单与状态转移表
+
+采用三层架构：
+  前端（浏览器）→ 后端（Flask）→ 中间件（scrcpy / ffmpeg / faster-whisper /
+  distiller.py+Ollama）→ 数据层（文件系统）
+
+前后端通过 RESTful API + 轮询机制通信（非 SSE）。
+
+================================================================================
+二、目录结构
+================================================================================
+
+音频转文本/
+├── app.py                      Flask 主程序入口（注册蓝图、启动服务）
+├── config.py                   全局配置（路径/状态/模型/阈值/服务器/提示词）
+├── requirements.txt            Python 依赖清单
+├── start_server.bat            Windows 启动脚本
+├── start_server.sh             Linux/macOS 启动脚本
+├── routes/                     路由层（API 接口）
+│   ├── system_routes.py        系统/健康/根目录/日志/模型拉取
+│   ├── recording_routes.py     录制/片段/转录进度
+│   ├── correction_routes.py    文本纠正/音频流
+│   └── distillation_routes.py  蒸馏/进度/结果
+├── services/                   业务服务层
+│   ├── state_service.py        线程安全状态管理+原子写+崩溃恢复
+│   ├── recording_service.py    scrcpy录制+ffmpeg转码+pydub分割
+│   ├── audio_service.py        音频转码/静音检测/分割/合并
+│   ├── transcription_service.py faster-whisper 转录（任务队列+进度）
+│   ├── correction_service.py   纠正文本加载/保存/状态流转
+│   ├── distillation_service.py 蒸馏任务队列+暂停继续+失败重试
+│   └── health_service.py       中间件健康检查（守护线程）
+├── scripts/
+│   └── distiller.py            蒸馏中间件（调用 Ollama /api/generate）
+├── utils/                      工具层
+│   ├── logger.py               统一日志（内存缓存+分级）
+│   ├── file_utils.py           路径校验/原子写/编号管理/回收站
+│   └── cache_manager.py        线程安全缓存（健康结果/Whisper模型单例）
+├── templates/
+│   └── index.html              前端单页（三Tab+顶部栏+底部日志）
+├── static/
+│   ├── css/style.css           样式（设计系统变量+响应布局）
+│   └── js/
+│       ├── api.js              API 通信封装（统一请求+错误重试）
+│       ├── polling.js          轮询管理器
+│       ├── log.js              日志面板
+│       ├── utils.js            工具函数（状态映射/时间/Toast/Confirm）
+│       ├── recording.js        录制分割界面逻辑
+│       ├── correction.js       文本纠正界面逻辑（含草稿自动保存）
+│       ├── distillation.js     蒸馏提取界面逻辑
+│       └── app.js              应用主入口（初始化/Tab切换/全局状态）
+├── 原型文档/                   需求与规范文档（开发依据）
+├── 改进建议/                   P2/P3 优化建议
+└── 产品与汇报文档/             本文档所在目录
+
+================================================================================
+三、API 接口清单（代码内已用注释标注，此处统一说明）
+================================================================================
+
+所有 API 均以 JSON 返回 {success: bool, ...}。涉及外部中间件的接口在对应
+路由文件与服务文件头部均有注释说明其依赖。
+
+----------------------------------------
+3.1 系统类（routes/system_routes.py）
+----------------------------------------
+GET  /
+    功能：返回前端单页 index.html
+    依赖：无
+
+GET  /api/health
+    功能：健康检查，检测 scrcpy / ffmpeg / faster-whisper / Ollama / ADB设备
+          的可用性
+    依赖：调用 health_service，间接依赖上述中间件（仅检测，不强制要求）
+
+GET  /api/status
+    功能：返回系统状态（根目录、全部片段状态缓存、distiller 是否加载）
+    依赖：无
+
+POST /api/root/select
+    功能：在独立线程中弹出 tkinter 文件夹选择对话框（避免阻塞 Flask 主线程）
+    说明：前端发起后轮询 /api/root/select/result 获取结果
+    依赖：tkinter（Python 自带）
+
+GET  /api/root/select/result
+    功能：获取文件夹选择结果（轮询接口）
+    返回：status=processing/done/cancelled
+
+POST /api/root/set
+    功能：手动设置根目录（带路径合法性校验、系统目录拦截）
+    请求体：{root_path: "/path/to/root"}
+    依赖：无
+
+GET  /api/root/refresh
+    功能：刷新状态缓存（重新扫描根目录下所有编号文件夹的 state.txt）
+    依赖：无
+
+GET  /api/logs
+    功能：获取内存中的日志列表
+    依赖：无
+
+POST /api/logs/clear
+    功能：清空日志
+    依赖：无
+
+POST /api/ollama/pull
+    功能：异步拉取 Ollama 模型（subprocess 后台执行 ollama pull）
+    请求体：{model: "qwen2:7b"}
+    依赖：Ollama CLI（ollama 命令需在 PATH）
+
+----------------------------------------
+3.2 录制分割类（routes/recording_routes.py）
+----------------------------------------
+GET  /api/recording/status
+    功能：获取录制状态（是否录制中、已录时长、是否后处理中、下一编号）
+    依赖：无
+
+POST /api/recording/start
+    功能：开始录制，启动 scrcpy 子进程（--no-video --record=xxx.mp4）
+    前置：健康检查 scrcpy / ffmpeg / ADB设备 必须可用
+    依赖：scrcpy、已连接的 Android 设备（USB调试）
+
+POST /api/recording/stop
+    功能：停止录制，终止 scrcpy 进程，启动后处理线程
+          （ffmpeg转码→pydub静音分割→创建编号文件夹→自动触发转录）
+    依赖：ffmpeg、pydub
+
+GET  /api/recording/clips
+    功能：获取片段列表（按编号降序，含状态/图标/时长）
+    依赖：无
+
+POST /api/recording/clips/delete
+    功能：删除片段（先移入 _trash/ 回收站，再编号重排保持连续）
+    请求体：{folder_id: "000007"}
+    约束：state=1/4/5/6/7/-1 锁定不可删除
+    依赖：无
+
+POST /api/recording/clips/merge
+    功能：合并相邻片段（取最小编号，拼接音频，后续编号前移）
+    请求体：{folder_ids: ["000007","000008"]}
+    约束：仅相邻编号可合并；锁定状态不可合并
+    依赖：pydub（音频拼接）
+
+GET  /api/recording/transcription/progress
+    功能：获取转录进度（总数/已处理/当前/失败列表/百分比/是否运行/是否完成）
+    依赖：无
+
+POST /api/recording/transcription/retry
+    功能：重试单个转录失败片段（state 8:transcribe → 6 → 2/8）
+    请求体：{folder_id: "000007"}
+    依赖：faster-whisper
+
+GET  /api/recording/next-number
+    功能：获取下一个起始编号（最大编号+1，空目录返回 000001）
+    依赖：无
+
+----------------------------------------
+3.3 文本纠正类（routes/correction_routes.py）
+----------------------------------------
+GET  /api/correction/list
+    功能：获取可纠正片段列表（state>=2），含待纠正/已纠正统计
+    依赖：无
+
+GET  /api/correction/load/<folder_id>
+    功能：加载片段文本
+          state=2 返回 original.txt（待纠正）
+          state=3 返回 corrected.txt（已纠正）
+          state=4/5 返回 corrected.txt（只读）
+    路径安全：folder_id 须匹配 ^\d{6}$ 并 realpath 校验
+    依赖：无
+
+POST /api/correction/save
+    功能：保存纠正文本，写入 corrected.txt
+          state=2 → 3；state=4/5 拒绝；返回下一待纠正编号
+    请求体：{folder_id: "000003", content: "..."}
+    依赖：无
+
+GET  /api/correction/audio/<folder_id>
+    功能：流式返回 recording.wav（供 HTML5 音频播放器加载）
+    路径安全：folder_id 校验 + safe_join 防目录穿越
+    依赖：无
+    说明：文本纠正界面的音频播放器按约束保持不变（原生 HTML5 audio）
+
+----------------------------------------
+3.4 蒸馏提取类（routes/distillation_routes.py）
+----------------------------------------
+GET  /api/distillation/list
+    功能：获取蒸馏片段列表（state>=2），标注可选/不可选/失败可重试
+    依赖：distiller.py 是否加载
+
+POST /api/distillation/output_dir/set
+    功能：设置蒸馏结果存放目录（不存在自动创建，拦截系统目录）
+    请求体：{output_dir: "/path/to/output"}
+    依赖：无
+
+POST /api/distillation/start
+    功能：开始批量蒸馏（逐个处理 state=3 片段，3→7→4/8）
+    请求体：{folder_ids: ["000003","000004"]}
+    连续3次失败自动暂停
+    依赖：distiller.py + Ollama 服务（POST /api/generate）
+
+POST /api/distillation/continue
+    功能：继续被暂停的蒸馏任务（清除暂停标志，重置连续失败计数）
+    依赖：同上
+
+POST /api/distillation/stop
+    功能：停止蒸馏任务（等待当前片段完成）
+    依赖：无
+
+GET  /api/distillation/progress
+    功能：获取蒸馏进度（总数/已处理/当前/失败/状态/是否运行/暂停/完成）
+    依赖：无
+
+GET  /api/distillation/result/<folder_id>
+    功能：加载蒸馏结果文件内容（存放目录下 {folder_id}.txt）
+    依赖：无
+
+POST /api/distillation/retry
+    功能：重试单个蒸馏失败片段（state 8:distill → 7 → 4/8）
+    请求体：{folder_id: "000007"}
+    依赖：distiller.py + Ollama
+
+GET  /api/distillation/prompt
+    功能：获取蒸馏提示词模板（只读展示，{text} 替换为占位说明）
+    依赖：无
+
+----------------------------------------
+3.5 蒸馏中间件接口（scripts/distiller.py）
+----------------------------------------
+distiller.py 通过 HTTP 调用 LLM 服务，支持多 provider 切换（由 config.LLM_PROVIDER 控制）。
+非 Flask 路由，说明如下：
+
+【provider=ollama】（默认，本地）
+  调用接口：POST http://localhost:11434/api/generate
+  请求体：{model, prompt, stream:false, options:{temperature, num_predict}}
+  响应体：{model, response, done, eval_count, total_duration, ...}
+  健康检查：GET http://localhost:11434/api/tags
+
+【provider=openai】（OpenAI 兼容：OpenAI / DeepSeek / Moonshot 等）
+  调用接口：POST {config.LLM_API_URL}（/v1/chat/completions 兼容格式）
+  请求头：Authorization: Bearer {LLM_API_KEY}
+  请求体：{model, messages:[{role,content}], temperature, max_tokens, stream:false}
+  响应体：{choices:[{message:{content}}], ...}
+
+【provider=qwen】（阿里通义千问 DashScope，OpenAI 兼容模式）
+  调用接口：POST {config.LLM_API_URL}
+  （DashScope 兼容模式请求格式与 OpenAI 一致）
+
+【provider=zhipu】（智谱 GLM，OpenAI 兼容格式）
+  调用接口：POST {config.LLM_API_URL}（/api/paas/v4/chat/completions）
+
+distiller.distill(text, prompt) 返回：
+    {success, summary(≤30字概括), full_text(完整结果), prompt(回显), error}
+
+被 distillation_service.py 通过 importlib 动态加载调用（方案A），
+亦支持命令行 stdin/stdout 方式（备选 subprocess 方式）。
+
+切换 provider：仅需修改 config.py 中 LLM_PROVIDER 及对应配置项，distiller.py
+与上层服务代码无需改动。健康检查（/api/health）会根据 provider 自动切换检测逻辑
+（ollama 实际请求 /api/tags；外接 API 校验配置完整性，不消耗 token）。
+
+================================================================================
+四、中间件依赖说明
+================================================================================
+
+本系统默认为纯本地部署，以下中间件需用户自行安装，代码通过健康检查接口
+（/api/health）检测其可用性，并在对应操作前校验：
+
+1. scrcpy      —— 录制手机音频（--no-video --record）
+                   需 Android 设备 USB 连接并开启 USB 调试
+2. ffmpeg      —— 将 scrcpy 输出的 MP4 转码为 16kHz/mono WAV
+3. faster-whisper —— 语音转文字（本地模型，默认 base + 中文）
+4. 蒸馏 LLM    —— 默认使用本地 Ollama（模型 qwen2:7b），需运行 ollama serve
+                   并 ollama pull 模型
+   【可选替代】通过 config.py 的 LLM_PROVIDER 开关可切换为外接 API：
+     - "openai" : OpenAI / DeepSeek / Moonshot 等兼容接口
+     - "qwen"   : 阿里通义千问 DashScope（OpenAI 兼容模式）
+     - "zhipu"  : 智谱 GLM（OpenAI 兼容格式）
+   切换时需在 config.py 填写 LLM_API_KEY / LLM_API_URL / LLM_API_MODEL。
+   注意：使用外接 API 会将纠正文本上传至云端，违背项目纯本地定位，请按需取舍。
+5. pydub       —— 音频静音检测/分割/合并（Python 库，pip 安装）
+
+Python 依赖见 requirements.txt：Flask / faster-whisper / pydub / requests
+
+================================================================================
+五、已实现功能清单
+================================================================================
+
+【录制分割】
+  - scrcpy 录制手机音频（停止后统一分割，非实时分割，符合时序图规范）
+  - ffmpeg 转码 MP4→16kHz/mono WAV
+  - pydub 静音检测 + 音频分割，自动创建 6 位编号文件夹
+  - 停止后自动触发转录线程
+  - 片段删除（移入 _trash/ 回收站 + 编号重排保持连续）
+  - 片段合并（相邻校验 + 音频拼接 + 编号前移）
+  - 转录进度轮询 + 失败重试
+
+【文本纠正】
+  - 片段列表（state>=2），区分待纠正/已纠正/只读
+  - 加载 original.txt / corrected.txt
+  - 保存 corrected.txt，state 2→3，自动跳转下一待纠正片段
+  - HTML5 音频播放器（按约束保持不变）
+  - 草稿 localStorage 每 5 秒自动保存（防丢失）
+  - 路径安全校验（^\d{6}$ + realpath 防目录穿越）
+
+【蒸馏提取】
+  - 片段列表（state>=2），标注可选状态
+  - 提示词模板只读展示
+  - 存放目录设置（自动创建 + 系统目录拦截）
+  - 批量蒸馏（state 3→7→4/8），调用 distiller.py+Ollama
+  - 暂停/继续（连续3次失败自动暂停）
+  - 停止蒸馏（等待当前片段完成）
+  - 蒸馏结果查看 + 失败重试
+
+【状态管理】
+  - state.txt 持久化 + 内存缓存（threading.RLock 线程安全）
+  - 原子写（临时文件 + rename）
+  - 崩溃恢复：启动时将中间态 6/7 回退为 0/3
+  - 完整状态转移：0/1/2/3/4/5/6/7/8/-1
+
+【系统】
+  - 健康检查守护线程（定期检测中间件）
+  - tkinter 文件夹选择（独立线程，避免阻塞 Flask）
+  - 统一日志面板（内存缓存 + 分级 + 前端轮询）
+  - 全局错误处理（404/500 JSON 响应）
+
+================================================================================
+六、未实现 / 受限部分说明
+================================================================================
+
+以下部分因技术方案选型或环境依赖未能/不需在代码中实现，特此说明：
+
+1. 录制中实时分割（state=1 实时片段）
+   说明：原型文档《录制分割数据流时序图》明确采用「停止录制后统一分割」
+         方案，不采用实时分割。理由：scrcpy --record 持续锁定文件，无法在
+         写入中可靠读取分析。因此 state=1（录制中）在本方案中不产生独立
+         编号文件夹，录制期间仅维护内存中的录制状态，停止后才创建 state=0
+         的片段。此为规范规定的方案，非功能缺失。
+
+2. 中间件本身的安装与运行
+   说明：scrcpy / ffmpeg / faster-whisper / Ollama 为外部独立软件，需用户
+         自行安装并加入 PATH。代码仅通过 subprocess / HTTP 调用它们，无法
+         在程序内自动安装。健康检查接口会明确提示缺失项。
+         - faster-whisper 首次运行需下载模型（base 约 100MB）
+         - Ollama 需先 ollama serve 并 ollama pull qwen2:7b
+
+3. Android 设备连接
+   说明：录制功能依赖 Android 手机通过 USB 连接并开启 USB 调试。若设备未
+         连接，/api/recording/start 会返回错误提示。代码无法代替用户完成
+         物理连接与开发者选项配置。
+
+4. 生产级并发与部署
+   说明：按原型文档要求，系统使用 Flask 内置开发服务器（threaded=True），
+         面向本地单用户场景，未配置 WSGI（gunicorn/uwsgi）与反向代理。
+         不适用于多用户高并发生产环境。此为定位约束，非缺陷。
+
+5. 蒸馏结果质量
+   说明：蒸馏质量取决于本地 Ollama 模型能力（默认 qwen2:7b）。代码完成
+         了完整的调用、重试、暂停、结果落盘逻辑，但 LLM 输出内容的准确性
+         与结构化程度由模型本身决定，无法在代码层面保证。
+
+6. 跨平台路径兼容
+   说明：启动脚本提供 .bat（Windows）与 .sh（Linux/macOS）两版。系统
+         目录拦截列表已包含 Windows 与 Unix 典型路径。但 scrcpy 在部分
+         Linux 发行版需额外配置音频捕获后端，本程序未做特殊适配。
+
+================================================================================
+七、启动方式
+================================================================================
+
+本项目的 Python 解释器须通过 conda 配置，约定环境名为 audio2text。
+启动脚本会自动完成：检测 conda → 创建环境（首次）→ 激活 → 安装依赖 → 启动。
+
+1. 环境准备
+   - 安装 Anaconda 或 Miniconda（提供 conda 与 Python 3.10）
+   - 安装外部中间件：scrcpy、ffmpeg、Ollama
+   - 运行 Ollama 服务：ollama serve
+   - 拉取模型：ollama pull qwen2:7b
+   - 连接 Android 设备并开启 USB 调试
+
+2. 创建 conda 环境（手动方式，亦可由启动脚本自动创建）
+   conda create -n audio2text python=3.10 -y
+   conda activate audio2text
+   pip install -r requirements.txt
+
+3. 启动服务
+   Windows：双击 start_server.bat
+   Linux/macOS：bash start_server.sh
+   脚本内部流程：
+     a) 检测 conda 可用性
+     b) 若环境 audio2text 不存在则自动创建（python=3.10）
+     c) conda activate audio2text
+     d) 检测并安装 requirements.txt 依赖
+     e) python app.py
+
+   手动启动（已激活环境后）：
+     conda activate audio2text
+     python app.py
+
+4. 在 IDE 中配置解释器（如 PyCharm/VSCode）
+   将项目解释器指向 conda 环境 audio2text：
+   - Windows: %USERPROFILE%\anaconda3\envs\audio2text\python.exe
+   - Linux/macOS: ~/anaconda3/envs/audio2text/bin/python
+     （路径随 Anaconda/Miniconda 安装位置而定）
+
+5. 访问
+   启动后自动打开浏览器：http://127.0.0.1:5000
+   首次使用需在顶部栏选择/设置根目录
+
+================================================================================
+八、线程模型对照（依据《线程模型图》）
+================================================================================
+
+T0  Flask 主线程        —— 接收请求/路由/读写状态缓存（加锁）
+T1  scrcpy 子进程       —— subprocess.Popen 管理，录制音频
+T2  转码线程            —— 后处理线程内 ffmpeg 转码 MP4→WAV
+T3  分割线程            —— 后处理线程内 pydub 静音检测+分割
+                          （T2+T3 合并为 _post_process_worker 后处理线程）
+T4  转录工作线程        —— transcription_service，串行处理，0→6→2/8
+T5  蒸馏工作线程        —— distillation_service，串行处理，3→7→4/8
+T6  健康检查守护线程    —— health_service，定期检测中间件
+
+共享资源保护：
+  - state_cache：threading.RLock
+  - 录制状态：threading.Lock
+  - 转录进度/蒸馏进度：threading.Lock
+  - 文件夹选择对话框：threading.Lock
+  - Whisper 模型单例：线程安全缓存
+
+================================================================================
+文档结束
+================================================================================

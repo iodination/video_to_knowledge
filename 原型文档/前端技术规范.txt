@@ -1,0 +1,350 @@
+================================================================================
+前端技术规范
+================================================================================
+说明：本文档规定前端技术栈、目录结构、通信策略、组件方案，供开发直接参照。
+生成日期：2026-08-12
+
+================================================================================
+一、技术栈选型
+================================================================================
+
+1.1 核心技术
+  - HTML5 单页应用（SPA），不含路由库，通过 JS 切换 Tab
+  - JavaScript: 原生 ES6+（vanilla JS），不使用框架（Vue/React）
+  - CSS: 原生 CSS + CSS 变量，不使用框架（Bootstrap/Tailwind）
+  - 通信: Fetch API（RESTful JSON），轮询方式获取进度
+
+1.2 选型理由
+  - 本项目为单用户本地工具，无需框架的组件化/虚拟DOM能力
+  - 原生 JS + CSS 减少构建工具链依赖，降低部署复杂度
+  - Flask 直接 serve 静态文件，无需 npm/webpack 构建步骤
+
+1.3 浏览器兼容性
+  - 目标: Chrome 90+ / Edge 90+（本地使用，无需兼容旧浏览器）
+  - 使用 ES6 modules、CSS Grid、localStorage、Fetch API
+
+================================================================================
+二、目录结构
+================================================================================
+
+static/
+├── css/
+│   └── style.css              # 全局样式（含 CSS 变量定义）
+├── js/
+│   ├── app.js                 # 入口：初始化、Tab切换、全局状态
+│   ├── api.js                 # API 封装：所有 Fetch 请求函数
+│   ├── polling.js             # 轮询管理器：注册/停止轮询任务
+│   ├── recording.js           # 录制分割界面逻辑
+│   ├── correction.js          # 文本纠正界面逻辑
+│   ├── distillation.js        # 蒸馏提取界面逻辑
+│   ├── log.js                 # 全局日志区管理
+│   └── utils.js               # 工具函数（格式化时间、状态映射等）
+└── index.html（通过 Flask templates 渲染）
+
+templates/
+└── index.html                 # Flask Jinja2 模板，引用 static 下的 CSS/JS
+
+================================================================================
+三、CSS 变量与设计系统
+================================================================================
+
+3.1 颜色变量（:root）
+
+  --bg: #f8f9fa              /* 页面背景 */
+  --bg2: #ffffff             /* 卡片/面板背景 */
+  --bg3: #e9ecef             /* 输入框/表格表头背景 */
+  --ink: #212529             /* 主文字色 */
+  --muted: #6c757d           /* 次要文字色 */
+  --rule: #dee2e6            /* 边框色 */
+  --accent: #2563eb          /* 主色调（蓝色，按钮/链接） */
+  --accent2: #7c3aed         /* 次色调（紫色，高亮） */
+
+  /* 状态色 */
+  --color-success: #22c55e   /* 绿色（成功/录制中） */
+  --color-warning: #f59e0b   /* 橙色（警告/暂停） */
+  --color-error: #ef4444     /* 红色（错误/失败） */
+  --color-info: #3b82f6      /* 蓝色（信息/空闲） */
+
+3.2 字体
+
+  font-family: -apple-system, "Microsoft YaHei", "Segoe UI", sans-serif;
+  mono-font-family: "Cascadia Code", "Consolas", "Courier New", monospace;
+
+  正文: 14px / line-height 1.6
+  标题: 18px bold / 16px bold / 14px bold
+  日志: 12px monospace
+
+3.3 间距与圆角
+
+  --space-xs: 4px
+  --space-sm: 8px
+  --space-md: 16px
+  --space-lg: 24px
+  --radius: 6px
+
+================================================================================
+四、页面结构与 Tab 切换
+================================================================================
+
+4.1 HTML 骨架
+
+  <body>
+    <div id="app">
+      <!-- 顶部栏 -->
+      <header class="topbar">
+        <nav class="tabs">
+          <button class="tab active" data-tab="recording">录制分割</button>
+          <button class="tab" data-tab="correction">文本纠正</button>
+          <button class="tab" data-tab="distillation">蒸馏提取</button>
+        </nav>
+        <div class="root-selector">
+          <input id="rootPath" type="text" readonly placeholder="请选择根目录">
+          <button id="btnBrowse">浏览</button>
+          <button id="btnRefresh">刷新状态</button>
+        </div>
+        <div class="health-status">
+          <!-- 健康检查红绿点 -->
+          <span class="health-dot" id="health-scrcpy"></span>
+          <span class="health-dot" id="health-ffmpeg"></span>
+          <span class="health-dot" id="health-whisper"></span>
+          <span class="health-dot" id="health-ollama"></span>
+        </div>
+      </header>
+
+      <!-- 主内容区 -->
+      <main class="content">
+        <section id="view-recording" class="view active"></section>
+        <section id="view-correction" class="view"></section>
+        <section id="view-distillation" class="view"></section>
+      </main>
+
+      <!-- 底部日志区 -->
+      <footer class="log-panel">
+        <div class="log-header">
+          <span>全局运行日志</span>
+          <button id="btnClearLog">清空日志</button>
+        </div>
+        <div id="logContent" class="log-content"></div>
+      </footer>
+    </div>
+  </body>
+
+4.2 Tab 切换逻辑（app.js）
+
+  - 点击 Tab 按钮：隐藏所有 .view，显示对应的 .view
+  - 切换前检查：若当前界面有未保存的编辑内容（文本纠正界面），弹确认对话框
+  - 切换后动作：
+    - 停止当前 Tab 的专属轮询
+    - 启动新 Tab 的专属轮询
+    - 调用对应 Tab 的 refresh() 函数刷新数据
+  - 后台进程不受 Tab 切换影响（轮询只是获取进度，不控制进程）
+
+================================================================================
+五、API 通信封装（api.js）
+================================================================================
+
+5.1 统一请求函数
+
+  async function apiRequest(url, options = {}) {
+    try {
+      const resp = await fetch(url, {
+        headers: { 'Content-Type': 'application/json' },
+        ...options
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.success) {
+        throw new Error(data.error?.message || `请求失败: ${resp.status}`);
+      }
+      return data;
+    } catch (err) {
+      // 网络错误重试（最多3次，间隔1秒）
+      Log.error(`API错误: ${err.message}`);
+      throw err;
+    }
+  }
+
+5.2 API 函数清单
+
+  // 系统
+  Api.getStatus()                    → GET /api/status
+  Api.selectRoot()                   → POST /api/root/select
+  Api.setRoot(path)                  → POST /api/root/set
+  Api.refreshCache()                 → GET /api/root/refresh
+  Api.health()                       → GET /api/health
+
+  // 录制
+  Api.recordingStart(rootPath)       → POST /api/recording/start
+  Api.recordingStop()                → POST /api/recording/stop
+  Api.recordingStatus()              → GET /api/recording/status
+  Api.recordingClips()               → GET /api/recording/clips
+  Api.recordingDeleteClip(folderId)  → POST /api/recording/clips/delete
+  Api.recordingMergeClips(folderIds) → POST /api/recording/clips/merge
+  Api.recordingTranscriptionProgress → GET /api/recording/transcription/progress
+
+  // 纠正
+  Api.correctionList()               → GET /api/correction/list
+  Api.correctionLoad(folderId)       → GET /api/correction/load/{id}
+  Api.correctionSave(folderId, text) → POST /api/correction/save
+
+  // 蒸馏
+  Api.distillationList()             → GET /api/distillation/list
+  Api.distillationStart(folderIds)   → POST /api/distillation/start
+  Api.distillationContinue()         → POST /api/distillation/continue
+  Api.distillationStop()             → POST /api/distillation/stop
+  Api.distillationProgress()         → GET /api/distillation/progress
+  Api.distillationResult(folderId)   → GET /api/distillation/result/{id}
+
+================================================================================
+六、轮询管理器（polling.js）
+================================================================================
+
+6.1 设计
+
+  全局轮询注册表，每个轮询任务有唯一 key。切换 Tab 时停止旧 Tab 的轮询，
+  启动新 Tab 的轮询。全局轮询（如日志）不受 Tab 切换影响。
+
+6.2 接口
+
+  // 注册轮询任务
+  Polling.register(key, callback, intervalMs)
+    - key: 唯一标识（如 'recording-status', 'transcription-progress'）
+    - callback: 每次轮询执行的异步函数
+    - intervalMs: 轮询间隔（毫秒）
+
+  // 启动指定轮询
+  Polling.start(key)
+
+  // 停止指定轮询
+  Polling.stop(key)
+
+  // 停止所有轮询
+  Polling.stopAll()
+
+6.3 轮询任务表
+
+  | key                    | 间隔 | 所属Tab | 触发条件                    |
+  |------------------------|------|---------|-----------------------------|
+  | recording-status       | 2秒  | 录制    | is_recording=true 时        |
+  | transcription-progress | 2秒  | 录制    | 转录进行中时                |
+  | correction-list        | 5秒  | 纠正    | 始终（检测新片段）           |
+  | distillation-progress  | 3秒  | 蒸馏    | 蒸馏进行中时                |
+  | health-check           | 30秒 | 全局    | 始终                        |
+
+6.4 轮询防抖
+
+  - 若上一次请求尚未返回，跳过本次轮询（不重叠请求）
+  - 请求失败时不停止轮询，在日志区显示错误后继续
+
+================================================================================
+七、组件方案
+================================================================================
+
+7.1 确认对话框（替代原生 confirm()）
+
+  function showConfirm(message) → Promise<boolean>
+  - 自定义 modal 弹窗，遮罩层 + 居中卡片
+  - 两个按钮: "确认"（蓝色）/ "取消"（灰色）
+  - 返回 Promise，用户点击后 resolve
+
+7.2 提示条（Toast）
+
+  function showToast(message, type='info', duration=3000)
+  - type: 'info' | 'success' | 'warning' | 'error'
+  - 固定在右上角，自动消失
+  - 用于操作反馈（如"删除成功"、"保存成功"）
+
+7.3 日志区（log.js）
+
+  Log.info(message)    → 蓝色文字
+  Log.success(message) → 绿色文字
+  Log.warning(message) → 橙色文字
+  Log.error(message)   → 红色文字
+  - 每条日志格式: [YYYY-MM-DD HH:MM:SS] 消息内容
+  - 自动滚动到底部
+  - 最多显示500条（超出时移除最旧的）
+
+7.4 状态图标映射（utils.js）
+
+  const STATE_MAP = {
+    0:  { icon: '⏸', text: '待录制',   color: 'muted'   },
+    1:  { icon: '●', text: '录制中',   color: 'success' },
+    2:  { icon: '📄', text: '已转录',   color: 'info'    },
+    3:  { icon: '✅', text: '已纠正',   color: 'success' },
+    4:  { icon: '🔒', text: '已蒸馏',   color: 'muted'   },
+    5:  { icon: '🔒', text: '已冻结',   color: 'muted'   },
+    6:  { icon: '⏳', text: '转录中',   color: 'warning' },
+    7:  { icon: '⏳', text: '蒸馏中',   color: 'warning' },
+    8:  { icon: '❌', text: '失败',     color: 'error'   },
+    '-1': { icon: '❌', text: '异常',   color: 'error'   },
+  };
+
+================================================================================
+八、文本纠正界面草稿自动保存
+================================================================================
+
+8.1 localStorage 草稿
+
+  // 草稿 key 格式: draft_{folderId}
+  // 草稿 value: 编辑器文本内容（字符串）
+
+  // 保存草稿（每5秒 + 失焦时触发）
+  function saveDraft(folderId, content) {
+    localStorage.setItem(`draft_${folderId}`, content);
+  }
+
+  // 加载草稿
+  function loadDraft(folderId) {
+    return localStorage.getItem(`draft_${folderId}`);
+  }
+
+  // 清除草稿（确认保存后调用）
+  function clearDraft(folderId) {
+    localStorage.removeItem(`draft_${folderId}`);
+  }
+
+8.2 恢复流程
+
+  - 加载片段时：先检查是否有草稿
+  - 有草稿：弹提示"检测到未保存的草稿，是否恢复？"
+    - 是：编辑器加载草稿内容，标注"未保存 ⚠️"
+    - 否：清除草稿，加载磁盘文件内容
+
+8.3 beforeunload 事件
+
+  window.addEventListener('beforeunload', (e) => {
+    if (editorDirty) {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  });
+
+================================================================================
+九、健康检查状态栏
+================================================================================
+
+  - 页面加载时调用 GET /api/health
+  - 顶部栏显示4个圆点：scrcpy / ffmpeg / whisper / ollama
+  - 绿色圆点 = 可用，红色圆点 = 不可用
+  - 鼠标悬停显示版本号或错误信息
+  - 每30秒自动刷新一次
+  - 操作前检查：如点击"开始录制"前检查 scrcpy 和 ffmpeg 是否可用，
+    不可用则弹 Toast 提示并阻止操作
+
+================================================================================
+十、错误处理策略
+================================================================================
+
+  10.1 网络错误
+  - Fetch 失败：日志区显示"无法连接服务器"，3秒后自动重试
+  - 服务器 500：日志区显示错误信息，不自动重试
+
+  10.2 业务错误
+  - API 返回 {success: false}：根据 error.code 显示对应提示
+  - 路径越界：Toast 提示"路径不合法"
+  - 状态冲突：Toast 提示"该片段状态不允许此操作"
+
+  10.3 轮询错误
+  - 不中断轮询，在日志区记录错误
+  - 连续5次失败则停止该轮询，显示"连接中断，请刷新页面"
+
+================================================================================

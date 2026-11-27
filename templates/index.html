@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>抖音音频蒸馏助手</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+    <div id="app">
+        <!-- 顶部栏 -->
+        <header class="topbar">
+            <div class="topbar-left">
+                <span class="app-title">抖音音频蒸馏助手</span>
+                <nav class="tabs">
+                    <button class="tab active" data-tab="recording">录制分割</button>
+                    <button class="tab" data-tab="correction">文本纠正</button>
+                    <button class="tab" data-tab="distillation">蒸馏提取</button>
+                </nav>
+            </div>
+            <div class="topbar-right">
+                <div class="root-selector">
+                    <input id="rootPath" type="text" readonly placeholder="请选择根目录（须为纯英文路径）">
+                    <button id="btnBrowse" class="btn btn-sm">浏览</button>
+                    <button id="btnRefresh" class="btn btn-sm">刷新状态</button>
+                </div>
+                <div class="health-status" title="中间件健康状态">
+                    <span class="health-dot" id="health-scrcpy" title="scrcpy">sc</span>
+                    <span class="health-dot" id="health-ffmpeg" title="ffmpeg">ff</span>
+                    <span class="health-dot" id="health-whisper" title="whisper">wh</span>
+                    <span class="health-dot" id="health-ollama" title="ollama">ol</span>
+                </div>
+            </div>
+        </header>
+
+        <!-- 主内容区 -->
+        <main class="content">
+            <!-- 录制分割界面 -->
+            <section id="view-recording" class="view active">
+                <!-- 起始编号高亮区 -->
+                <div class="start-number-banner">
+                    <div class="start-number-main">本次将从 <span id="startNumber">000001</span> 开始</div>
+                    <div class="start-number-sub">检测到最大编号: <span id="maxNumber">无</span></div>
+                </div>
+
+                <!-- 录制控制区 -->
+                <div class="recording-control card">
+                    <div class="card-header">录制控制</div>
+                    <div class="card-body">
+                        <button id="btnStartRecord" class="btn btn-success">▶ 开始录制</button>
+                        <button id="btnStopRecord" class="btn btn-danger" disabled>■ 停止录制</button>
+                        <span class="timer-label">已录制: <span id="recordDuration">00:00:00</span></span>
+                        <span class="status-indicator" id="recordStatus">● 空闲</span>
+                    </div>
+                </div>
+
+                <!-- 片段列表 -->
+                <div class="clips-list card">
+                    <div class="card-header">
+                        <span>片段列表</span>
+                        <span class="header-right">
+                            显示行数: <input type="number" id="displayRows" min="5" max="30" value="20">
+                        </span>
+                    </div>
+                    <div class="card-body">
+                        <table class="clips-table">
+                            <thead>
+                                <tr>
+                                    <th width="60">选择</th>
+                                    <th width="100">编号</th>
+                                    <th width="100">时长</th>
+                                    <th width="120">状态</th>
+                                    <th width="200">操作</th>
+                                </tr>
+                            </thead>
+                            <tbody id="clipsTbody">
+                                <tr><td colspan="5" class="empty-tip">暂无片段，请开始录制</td></tr>
+                            </tbody>
+                        </table>
+                        <div class="clips-actions">
+                            <button id="btnMergeClips" class="btn btn-sm">合并选中行</button>
+                            <span class="clips-stats" id="clipsStats">共 0 个片段 | 总时长 00:00:00</span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 转录进度区 -->
+                <div class="transcription-progress card" id="transcriptionCard" style="display:none;">
+                    <div class="card-header">转录进度</div>
+                    <div class="card-body">
+                        <div class="progress-text" id="transcriptionText">空闲</div>
+                        <div class="progress-bar">
+                            <div class="progress-fill" id="transcriptionFill" style="width:0%"></div>
+                        </div>
+                        <div class="progress-info" id="transcriptionInfo">停止录制后自动启动转录</div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- 文本纠正界面 -->
+            <section id="view-correction" class="view">
+                <div class="correction-header card">
+                    <div class="card-body">
+                        <span>当前根目录: <span id="correctionRootPath">未设置</span></span>
+                        <span>总计: <span id="correctionTotal">0</span> 个片段</span>
+                        <span>待纠正: <span id="correctionPending">0</span> 个</span>
+                        <span class="mode-switch">纠正模式:
+                            <label><input type="radio" name="correctionMode" value="manual" checked> 人工</label>
+                            <label><input type="radio" name="correctionMode" value="ai" disabled> AI (开发中)</label>
+                        </span>
+                    </div>
+                </div>
+
+                <div class="correction-main">
+                    <!-- 左侧片段列表 -->
+                    <div class="correction-list card">
+                        <div class="card-header">
+                            <span>片段列表</span>
+                            <label class="filter-check">
+                                <input type="checkbox" id="correctionFilterPending"> 仅显示待纠正
+                            </label>
+                        </div>
+                        <div class="card-body">
+                            <div id="correctionListContainer" class="list-container"></div>
+                            <div class="list-nav">
+                                <button id="btnPrevCorrection" class="btn btn-sm">上一个</button>
+                                <button id="btnNextCorrection" class="btn btn-sm">下一个</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- 右侧编辑器 -->
+                    <div class="correction-editor card">
+                        <div class="card-header">
+                            <span id="correctionEditorTitle">当前: 无</span>
+                        </div>
+                        <div class="card-body">
+                            <div class="editor-label" id="editorLabel">请选择左侧片段</div>
+                            <textarea id="correctionEditor" class="editor" placeholder="选择片段后加载文本..." disabled></textarea>
+                            <div class="editor-status" id="editorStatus">未保存 ⚠️</div>
+                            <!-- 音频播放器（保持原生 HTML5 播放器，不修改） -->
+                            <div class="audio-player">
+                                <audio id="audioPlayer" controls></audio>
+                                <button id="btnLoadAudio" class="btn btn-sm">加载音频</button>
+                            </div>
+                            <div class="editor-actions">
+                                <button id="btnConfirmCorrection" class="btn btn-success" disabled>✅ 确认并生成纠正文本</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- 蒸馏提取界面 -->
+            <section id="view-distillation" class="view">
+                <div class="distillation-header card">
+                    <div class="card-body">
+                        <span>当前根目录: <span id="distillRootPath">未设置</span></span>
+                        <span>总计: <span id="distillTotal">0</span> 个片段</span>
+                        <span>已纠正: <span id="distillCorrected">0</span> 个</span>
+                        <span>蒸馏脚本: <span id="distillScriptStatus">检查中</span></span>
+                    </div>
+                </div>
+
+                <div class="distillation-main">
+                    <!-- 左侧片段选择 -->
+                    <div class="distillation-list card">
+                        <div class="card-header">
+                            <span>片段选择</span>
+                            <label class="filter-check">
+                                <input type="checkbox" id="distillFilterPending"> 仅显示待蒸馏
+                            </label>
+                        </div>
+                        <div class="card-body">
+                            <div id="distillListContainer" class="list-container"></div>
+                            <div class="list-nav">
+                                <button id="btnSelectAll" class="btn btn-sm">全选</button>
+                                <button id="btnInvertSelect" class="btn btn-sm">反选</button>
+                                <button id="btnSelectPending" class="btn btn-sm">仅选待蒸馏</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- 右侧蒸馏区 -->
+                    <div class="distillation-result card">
+                        <div class="card-header">
+                            <span>蒸馏提示与结果</span>
+                        </div>
+                        <div class="card-body">
+                            <div class="output-dir-row">
+                                存放目录: <input type="text" id="distillOutputDir" readonly placeholder="默认根目录/distilled_results/">
+                                <button id="btnBrowseOutput" class="btn btn-sm">浏览</button>
+                            </div>
+
+                            <div class="prompt-section">
+                                <div class="section-label">提示词（只读）:</div>
+                                <textarea id="distillPrompt" class="prompt-display" readonly></textarea>
+                            </div>
+
+                            <div class="result-section">
+                                <div class="section-label" id="distillResultLabel">蒸馏结果:</div>
+                                <textarea id="distillResult" class="result-display" readonly placeholder="点击左侧编号查看蒸馏结果..."></textarea>
+                            </div>
+
+                            <div class="distill-actions">
+                                <button id="btnStartDistill" class="btn btn-success">▶ 开始蒸馏</button>
+                                <button id="btnContinueDistill" class="btn btn-warning" style="display:none;">继续蒸馏</button>
+                                <button id="btnStopDistill" class="btn btn-danger" style="display:none;">停止蒸馏</button>
+                            </div>
+
+                            <div class="distill-progress" id="distillProgressArea" style="display:none;">
+                                <div class="progress-text" id="distillProgressText">空闲</div>
+                                <div class="progress-bar">
+                                    <div class="progress-fill" id="distillProgressFill" style="width:0%"></div>
+                                </div>
+                                <div class="progress-info" id="distillStatusText">状态: 空闲</div>
+                                <div class="error-area" id="distillErrorArea"></div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </section>
+        </main>
+
+        <!-- 底部全局日志区 -->
+        <footer class="log-panel">
+            <div class="log-header">
+                <span>📋 全局运行日志</span>
+                <button id="btnClearLog" class="btn btn-sm">清空日志</button>
+            </div>
+            <div id="logContent" class="log-content"></div>
+        </footer>
+    </div>
+
+    <!-- Toast 容器 -->
+    <div id="toastContainer" class="toast-container"></div>
+
+    <!-- 确认对话框 -->
+    <div id="confirmDialog" class="modal" style="display:none;">
+        <div class="modal-mask"></div>
+        <div class="modal-card">
+            <div class="modal-body" id="confirmMessage">确认操作？</div>
+            <div class="modal-footer">
+                <button id="confirmOk" class="btn btn-primary">确认</button>
+                <button id="confirmCancel" class="btn btn-sm">取消</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 模块化加载 JS -->
+    <script src="{{ url_for('static', filename='js/utils.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/log.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/api.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/polling.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/recording.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/correction.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/distillation.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+</body>
+</html>

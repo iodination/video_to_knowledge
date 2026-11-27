@@ -1,0 +1,788 @@
+================================================================================
+线程模型图与并发规范
+================================================================================
+说明：本文档定义系统的线程架构、生命周期、共享资源访问、同步机制，
+      供后端开发直接参照。确保多线程场景下状态一致、无竞态、无死锁。
+生成日期：2026-08-12
+
+================================================================================
+一、线程总览
+================================================================================
+
+  本系统为单进程多线程架构，Flask 使用内置开发服务器（单进程），
+  所有耗时操作通过 threading.Thread 在后台执行。
+
+  线程清单:
+
+  | 线程编号 | 线程名称             | 类型     | 生命周期         | 核心职责           |
+  |----------|----------------------|----------|------------------|--------------------|
+  | T0       | Flask 主线程         | 前台线程 | 应用全程         | 接收请求、返回响应 |
+  | T1       | scrcpy 子进程        | 外部进程 | 录制开始→停止    | 捕获手机音频       |
+  | T2       | 转码线程             | 后台线程 | 停止录制时       | ffmpeg 转码 MP4→WAV|
+  | T3       | 分割线程             | 后台线程 | 转码完成后       | 静音检测+音频分割  |
+  | T4       | 转录工作线程         | 后台线程 | 分割完成后       | faster-whisper 转录|
+  | T5       | 蒸馏工作线程         | 后台线程 | 用户触发蒸馏时   | distiller.py 调用  |
+  | T6       | 健康检查线程（可选） | 守护线程 | 应用全程         | 定期检查中间件状态 |
+
+  注意:
+  - T1 是 scrcpy 外部子进程，非 Python 线程，通过 subprocess 管理
+  - T2、T3 在实际实现中可合并为一个"后处理线程"，此处拆开说明数据流
+  - T4、T5 不会同时运行同一个片段，但可能同时运行（转录 T4 处理片段A，
+    蒸馏 T5 处理片段B）
+
+================================================================================
+二、线程架构图
+================================================================================
+
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │                        Flask 进程 (单进程)                          │
+  │                                                                     │
+  │  ┌───────────────────────────────────────────────────────────────┐  │
+  │  │  T0: Flask 主线程 (Flask 开发服务器)                           │  │
+  │  │  ├── 接收前端 HTTP 请求                                       │  │
+  │  │  ├── 处理 API 路由                                            │  │
+  │  │  ├── 读取 state_cache（加锁）→ 返回 JSON                      │  │
+  │  │  ├── 启动/停止 scrcpy 子进程 (T1)                             │  │
+  │  │  ├── 启动后处理线程 (T2+T3)                                   │  │
+  │  │  ├── 启动转录线程 (T4)                                        │  │
+  │  │  ├── 启动蒸馏线程 (T5)                                        │  │
+  │  │  └── 写入 state_cache（加锁）← 用户操作触发                   │  │
+  │  └───────────────────────────────────────────────────────────────┘  │
+  │                              │                                      │
+  │    ┌─────────────────────────┼─────────────────────────┐            │
+  │    │                         │                         │            │
+  │    ▼                         ▼                         ▼            │
+  │  ┌──────────┐         ┌──────────────┐         ┌──────────────┐    │
+  │  │ T1:      │         │ T4: 转录线程  │         │ T5: 蒸馏线程  │    │
+  │  │ scrcpy   │         │              │         │              │    │
+  │  │ 子进程   │         │ 遍历 state=0 │         │ 遍历 state=3 │    │
+  │  │ (外部)   │         │ → 0→6→2/8   │         │ → 3→7→4/8   │    │
+  │  └──────────┘         └──────────────┘         └──────────────┘    │
+  │    │ (停止后)              │                        │               │
+  │    ▼                      │                        │               │
+  │  ┌──────────────────┐     │                        │               │
+  │  │ T2+T3:           │     │                        │               │
+  │  │ 后处理线程       │─────┘                        │               │
+  │  │ ffmpeg转码→      │ 启动 T4                     │               │
+  │  │ pydub分割→       │                              │               │
+  │  │ 创建编号文件夹   │                              │               │
+  │  └──────────────────┘                              │               │
+  │                                                    │               │
+  │  ┌─────────────────────────────────────────────────────────────┐   │
+  │  │              共享资源: state_cache (Dict[str, int])          │   │
+  │  │              共享资源: failure_reason_cache (Dict[str, str]) │   │
+  │  │              共享资源: recording_state (录制状态对象)        │   │
+  │  │              同步机制: threading.RLock (state_service)      │   │
+  │  │              同步机制: threading.Lock (recording_state)     │   │
+  │  └─────────────────────────────────────────────────────────────┘   │
+  │                                                                     │
+  │  ┌───────────────────────────────────────────────────────────────┐  │
+  │  │  T6: 健康检查线程 (守护线程, 可选)                             │  │
+  │  │  ├── 每 30 秒检查 scrcpy/ffmpeg/whisper/ollama 可用性         │  │
+  │  │  └── 结果写入 health_cache（无需锁，单写多读，GIL 保护）       │  │
+  │  └───────────────────────────────────────────────────────────────┘  │
+  └─────────────────────────────────────────────────────────────────────┘
+
+================================================================================
+三、各线程详细说明
+================================================================================
+
+--------------------------------------------------------------------------------
+T0: Flask 主线程
+--------------------------------------------------------------------------------
+
+  类型: 前台线程（非守护）
+  启动时机: 应用启动
+  终止时机: 应用退出（Ctrl+C 或进程终止）
+  阻塞特性: Flask 开发服务器单线程模式（app.run(threaded=False)），
+            请求串行处理；或启用 threaded=True 支持并发请求
+
+  职责:
+  - 接收前端所有 HTTP 请求
+  - 执行轻量操作（查询状态、保存文本、删除/合并片段）
+  - 启动/管理后台线程（录制、转录、蒸馏）
+  - 不执行耗时操作（避免阻塞响应）
+
+  共享资源访问:
+  - 读 state_cache: 通过 state_service.get_state() / get_all_states()（加 RLock）
+  - 写 state_cache: 通过 state_service.update_state()（加 RLock）
+  - 读 recording_state: 加 Lock 读取
+  - 写 recording_state: 加 Lock 写入
+
+  线程安全注意:
+  - Flask threaded=True 时，多个请求线程并发访问 state_cache
+  - 所有状态操作必须通过 state_service 接口，不能直接操作字典
+
+  Tkinter 阻塞问题（重要）:
+  - 弹出文件夹选择对话框时，tkinter.filedialog 会阻塞 Flask 主线程
+  - 解决方案: 在独立线程中执行 tkinter 对话框，通过 Event/Queue 传回结果
+  - 或使用浏览器端目录选择方案，完全避免 tkinter
+
+  伪代码:
+    # 文件夹选择（避免阻塞主线程）
+    def select_root_directory():
+        result = {"path": None}
+        def _dialog():
+            root = tk.Tk()
+            root.withdraw()
+            result["path"] = filedialog.askdirectory()
+            root.destroy()
+        # 在独立线程中执行
+        dialog_thread = threading.Thread(target=_dialog)
+        dialog_thread.start()
+        dialog_thread.join(timeout=60)  # 最多等待60秒
+        return result["path"]
+
+--------------------------------------------------------------------------------
+T1: scrcpy 子进程（外部进程）
+--------------------------------------------------------------------------------
+
+  类型: 外部子进程（subprocess.Popen）
+  启动时机: 用户点击【开始录制】
+  终止时机: 用户点击【停止录制】→ 发送 SIGTERM
+  阻塞特性: 非阻塞（Popen 启动后立即返回，录制在后台进行）
+
+  职责:
+  - 通过 USB 捕获手机音频
+  - 输出到 temp/scrcpy_raw.mp4
+
+  进程管理:
+    # 启动
+    proc = subprocess.Popen(
+        ["scrcpy", "--no-video", f"--record={output_path}"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE
+    )
+
+    # 停止
+    proc.terminate()  # SIGTERM
+    proc.wait(timeout=10)  # 等待退出，最多10秒
+    if proc.poll() is None:
+        proc.kill()  # 强制终止
+
+  共享资源访问:
+  - 不直接访问 state_cache
+  - 通过 recording_state 对象记录进程句柄和录制状态
+
+  异常处理:
+  - scrcpy 启动失败: 返回错误，前端提示"录制启动失败"
+  - scrcpy 意外退出: 检测 proc.poll() 非 None，标记录制异常
+  - 设备断开: scrcpy 进程自动退出，检测后清理
+
+--------------------------------------------------------------------------------
+T2+T3: 后处理线程（转码 + 分割）
+--------------------------------------------------------------------------------
+
+  类型: 后台线程（threading.Thread, daemon=False）
+  启动时机: scrcpy 子进程终止后
+  终止时机: 转码+分割完成（正常结束）或异常退出
+  阻塞特性: 阻塞执行（ffmpeg 转码和 pydub 分割是同步操作）
+
+  职责:
+  - 步骤1 (T2): ffmpeg 将 scrcpy_raw.mp4 转码为 raw_recording.wav
+  - 步骤2 (T3): pydub 静音检测 → 分割 → 创建编号文件夹
+  - 步骤3: 为每个片段写入 state.txt=0，更新 state_cache
+  - 步骤4: 启动转录线程 (T4)
+
+  执行流程:
+    def post_process(root_path, raw_mp4_path):
+        # 步骤1: ffmpeg 转码
+        wav_path = os.path.join(root_path, "temp", "raw_recording.wav")
+        subprocess.run([
+            "ffmpeg", "-i", raw_mp4_path,
+            "-ar", "16000", "-ac", "1", "-sample_fmt", "s16",
+            wav_path
+        ], check=True)
+        os.remove(raw_mp4_path)  # 删除原始 MP4
+
+        # 步骤2: 静音检测
+        audio = AudioSegment.from_wav(wav_path)
+        silence_points = detect_silence(audio)
+
+        # 步骤3: 分割
+        segments = split_audio(audio, silence_points)
+
+        # 步骤4: 创建编号文件夹
+        start_num = get_next_folder_number(root_path)
+        folder_ids = []
+        for i, seg in enumerate(segments):
+            folder_id = f"{start_num + i:06d}"
+            folder_path = os.path.join(root_path, folder_id)
+            os.makedirs(folder_path, exist_ok=True)
+            seg.export(os.path.join(folder_path, "recording.wav"), format="wav")
+            # 写入 state.txt=0，更新缓存
+            state_service.update_state(folder_id, 0)
+            folder_ids.append(folder_id)
+
+        # 步骤5: 启动转录线程
+        transcription_thread = threading.Thread(
+            target=transcribe_worker,
+            args=(folder_ids,)
+        )
+        transcription_thread.start()
+
+  共享资源访问:
+  - 写 state_cache: 通过 state_service.update_state()（加 RLock）
+  - 读 recording_state: 检查录制状态
+
+  异常处理:
+  - ffmpeg 转码失败: 保留原始 MP4，日志报错，不继续分割
+  - 静音检测无结果: 将完整音频作为一个片段
+  - 分割后片段数为0: 视为异常，不创建文件夹
+
+--------------------------------------------------------------------------------
+T4: 转录工作线程
+--------------------------------------------------------------------------------
+
+  类型: 后台线程（threading.Thread, daemon=False）
+  启动时机: 后处理线程完成后自动启动
+  终止时机: 所有片段转录完成（正常结束）或异常退出
+  阻塞特性: 阻塞执行（faster-whisper 推理是同步操作）
+
+  职责:
+  - 遍历所有 state=0 的片段
+  - 逐个转录: state 0→6→2（成功）或 0→6→8（失败）
+  - 调用 faster-whisper 将 recording.wav 转为 original.txt
+
+  执行流程:
+    def transcribe_worker(folder_ids):
+        progress = {"total": len(folder_ids), "processed": 0,
+                    "current": None, "failed": []}
+
+        for folder_id in folder_ids:
+            # 前置检查: 确认 state 仍为 0
+            current_state = state_service.get_state(folder_id)
+            if current_state != 0:
+                continue  # 可能被用户删除或状态已变
+
+            # state 0→6 (转录中)
+            progress["current"] = folder_id
+            state_service.update_state(folder_id, 6)
+
+            try:
+                # 加载音频
+                audio_path = os.path.join(root_dir, folder_id, "recording.wav")
+
+                # 调用 faster-whisper（同步阻塞）
+                model = WhisperModel("base", device="auto")
+                segments, info = model.transcribe(audio_path, language="zh")
+                text = "".join([seg.text for seg in segments])
+
+                # 写入 original.txt
+                output_path = os.path.join(root_dir, folder_id, "original.txt")
+                with open(output_path, "w", encoding="utf-8") as f:
+                    f.write(text)
+
+                # state 6→2 (已转录)
+                state_service.update_state(folder_id, 2)
+                progress["processed"] += 1
+
+            except Exception as e:
+                log_error(f"转录失败 {folder_id}: {e}")
+                # state 6→8 (失败)
+                state_service.update_state(folder_id, 8, reason="transcribe")
+                progress["failed"].append(folder_id)
+                progress["processed"] += 1
+
+        progress["current"] = None
+        log_success(f"转录完成: 成功 {progress['processed'] - len(progress['failed'])}, "
+                    f"失败 {len(progress['failed'])}")
+
+  共享资源访问:
+  - 读 state_cache: 通过 state_service.get_state()（加 RLock）
+  - 写 state_cache: 通过 state_service.update_state()（加 RLock）
+
+  线程安全注意:
+  - 转录过程中用户可能删除片段 → 前置检查 state
+  - 转录过程中用户可能停止服务 → 检查线程中断标志
+  - faster-whisper 模型加载较慢，建议全局缓存模型实例
+
+  并发控制:
+  - 同一时刻仅一个转录线程运行（全局标志 transcription_running）
+  - 不支持并行转录（faster-whisper 已占用大量 CPU/GPU 资源）
+
+--------------------------------------------------------------------------------
+T5: 蒸馏工作线程
+--------------------------------------------------------------------------------
+
+  类型: 后台线程（threading.Thread, daemon=False）
+  启动时机: 用户点击【开始蒸馏】
+  终止时机: 所有选中片段蒸馏完成、用户停止、或连续3次失败暂停
+  阻塞特性: 阻塞执行（distiller.py 调用 Ollama 是同步操作）
+
+  职责:
+  - 遍历用户选中的 state=3 的片段
+  - 逐个蒸馏: state 3→7→4（成功）或 3→7→8（失败）
+  - 调用 distiller.py（subprocess 或 importlib）
+
+  执行流程:
+    def distill_worker(folder_ids, output_dir, prompt_template):
+        progress = {"total": len(folder_ids), "processed": 0,
+                    "current": None, "failed": [], "paused": False}
+        consecutive_failures = 0
+
+        for folder_id in folder_ids:
+            # 检查暂停标志
+            if distillation_paused.is_set():
+                progress["paused"] = True
+                break
+
+            # 前置检查: 确认 state 仍为 3
+            current_state = state_service.get_state(folder_id)
+            if current_state != 3:
+                continue  # 状态已变，跳过
+
+            # state 3→7 (蒸馏中)
+            progress["current"] = folder_id
+            state_service.update_state(folder_id, 7)
+
+            # 构造 prompt
+            corrected_path = os.path.join(root_dir, folder_id, "corrected.txt")
+            with open(corrected_path, "r", encoding="utf-8") as f:
+                text = f.read()
+            prompt = prompt_template.replace("{text}", text)
+
+            # 调用 distiller.py（带重试）
+            result = call_distiller_with_retry(text, prompt)
+
+            if result["success"]:
+                # 写入蒸馏结果文件
+                output_file = os.path.join(output_dir, f"{folder_id}.txt")
+                with open(output_file, "w", encoding="utf-8") as f:
+                    f.write(result["summary"] + "\n" + result["full_text"])
+
+                # state 7→4 (已蒸馏)
+                state_service.update_state(folder_id, 4)
+                consecutive_failures = 0
+            else:
+                # 重试一次
+                result_retry = call_distiller(text, prompt)
+                if result_retry["success"]:
+                    # ... 写入文件，state 7→4
+                    consecutive_failures = 0
+                else:
+                    # state 7→8 (失败)
+                    state_service.update_state(folder_id, 8, reason="distill")
+                    progress["failed"].append(folder_id)
+                    consecutive_failures += 1
+
+                    if consecutive_failures >= 3:
+                        progress["paused"] = True
+                        log_warning("连续3次蒸馏失败，流程已暂停")
+                        break
+
+            progress["processed"] += 1
+
+        progress["current"] = None
+
+  共享资源访问:
+  - 读 state_cache: 通过 state_service.get_state()（加 RLock）
+  - 写 state_cache: 通过 state_service.update_state()（加 RLock）
+  - 读 distillation_paused: threading.Event（线程安全）
+
+  并发控制:
+  - 同一时刻仅一个蒸馏线程运行（全局标志 distillation_running）
+  - 转录线程和蒸馏线程可同时运行（处理不同片段）
+  - 但同一片段不会被两个线程同时处理（state 前置检查保证）
+
+--------------------------------------------------------------------------------
+T6: 健康检查线程（可选）
+--------------------------------------------------------------------------------
+
+  类型: 守护线程（daemon=True）
+  启动时机: 应用启动
+  终止时机: 随主进程退出自动终止
+  阻塞特性: 循环休眠+检查（非阻塞）
+
+  职责:
+  - 每 30 秒检查中间件可用性
+  - 结果写入 health_cache 字典
+
+  执行流程:
+    def health_check_loop():
+        while True:
+            health_cache["scrcpy"] = check_scrcpy()
+            health_cache["ffmpeg"] = check_ffmpeg()
+            health_cache["whisper"] = check_whisper()
+            health_cache["ollama"] = check_ollama()
+            time.sleep(30)
+
+  共享资源访问:
+  - 写 health_cache: 直接赋值（GIL 保证单条赋值原子性）
+  - 读 health_cache: 直接读取（无需锁）
+
+  注意:
+  - 健康检查不涉及 state_cache，无需 RLock
+  - 子进程调用（scrcpy --version 等）较慢，可设置超时
+
+================================================================================
+四、共享资源与同步机制
+================================================================================
+
+4.1 共享资源清单
+
+  | 资源名称              | 类型                  | 访问线程    | 同步机制           |
+  |-----------------------|-----------------------|------------|-------------------|
+  | state_cache           | Dict[str, int]        | T0,T2,T3,  | threading.RLock   |
+  |                       |                       | T4,T5      | (state_service)   |
+  | failure_reason_cache  | Dict[str, str]        | T0,T4,T5   | threading.RLock   |
+  |                       |                       |            | (state_service)   |
+  | recording_state       | 自定义对象             | T0,T1管理  | threading.Lock    |
+  |                       | (is_recording, proc,  |            | (recording_service)|
+  |                       |  start_time, ...)     |            |                   |
+  | transcription_progress| Dict[str, Any]        | T0,T4      | threading.Lock    |
+  |                       |                       |            | (transcription_   |
+  |                       |                       |            |  service)         |
+  | distillation_progress | Dict[str, Any]        | T0,T5      | threading.Lock    |
+  |                       |                       |            | (distillation_    |
+  |                       |                       |            |  service)         |
+  | distillation_paused   | threading.Event       | T0,T5      | Event（线程安全）  |
+  | health_cache          | Dict[str, Any]        | T0,T6      | GIL（无需显式锁）  |
+  | whisper_model         | WhisperModel 实例     | T4         | 全局单例（仅T4用） |
+
+4.2 state_cache 同步（核心）
+
+  锁: state_service._lock = threading.RLock()
+
+  为什么用 RLock 而非 Lock:
+  - 转录线程调用 update_state() 时，内部可能先调用 get_state() 检查前置状态
+  - RLock 允许同一线程多次 acquire，避免自死锁
+  - Lock 在同一线程二次 acquire 时会永久阻塞
+
+  锁的粒度:
+  - 模块级单锁（保护整个 state_cache 字典）
+  - 不为每个 folder_id 设置独立锁（过度设计，编号通常 < 1000）
+
+  锁的持有时间:
+  - get_state: 极短（字典查找）
+  - get_all_states: 短（字典浅拷贝）
+  - update_state: 较短（写文件 + 字典更新，磁盘 IO 在锁内）
+  - refresh_cache: 较长（全量扫描磁盘，但频率低，仅在启动和手动刷新时）
+
+  锁竞争分析:
+  - 前端轮询每 2~3 秒触发 get_all_states，持锁时间 < 1ms
+  - 转录线程每个片段触发 2~3 次 update_state，持锁时间 < 10ms
+  - 竞争概率低，RLock 不会成为瓶颈
+
+  update_state 持锁内的磁盘 IO:
+  - 原子写（临时文件 + rename）通常 < 5ms
+  - 如果磁盘极慢（如网络盘），可考虑降低锁粒度
+  - 当前方案: 磁盘 IO 在锁内，保证"写磁盘+更新缓存"的原子性
+
+4.3 recording_state 同步
+
+  锁: recording_service._lock = threading.Lock()
+
+  保护对象:
+  - is_recording: bool
+  - scrcpy_proc: subprocess.Popen 句柄
+  - start_time: float
+  - current_folder_id: str
+
+  访问场景:
+  - T0: 开始录制 → 写 is_recording=True, proc=...
+  - T0: 停止录制 → 读 proc → terminate → 写 is_recording=False
+  - T0: 查询状态 → 读 is_recording, start_time
+  - T2+T3: 后处理完成后 → 读 recording_state 确认已停止
+
+  为什么用 Lock 而非 RLock:
+  - recording_service 内部无嵌套调用
+  - Lock 性能略优于 RLock
+
+4.4 transcription_progress / distillation_progress 同步
+
+  锁: 各服务模块内 _lock = threading.Lock()
+
+  保护对象:
+  - total: int
+  - processed: int
+  - current: str | None
+  - failed: List[str]
+  - paused: bool（仅蒸馏）
+
+  访问场景:
+  - T4/T5: 处理过程中更新进度
+  - T0: 前端轮询查询进度
+
+4.5 distillation_paused 同步
+
+  类型: threading.Event
+
+  使用方式:
+  - T0: 用户点击【继续蒸馏】→ distillation_paused.clear()
+  - T0: 用户点击【停止蒸馏】→ 设置 stop 标志
+  - T5: 每个片段处理前检查 distillation_paused.is_set()
+
+  Event 的优势:
+  - 线程安全，无需手动加锁
+  - clear() / set() / is_set() 操作原子
+
+4.6 health_cache 同步
+
+  无需显式锁:
+  - T6 单线程写入
+  - T0 多线程读取
+  - Python GIL 保证字典单条赋值的原子性
+  - 允许读到稍旧的数据（健康状态非实时关键）
+
+================================================================================
+五、线程生命周期时序
+================================================================================
+
+5.1 完整录制→转录流程时序
+
+  时间轴 →
+
+  T0(主线程)   T1(scrcpy)   T2+T3(后处理)   T4(转录)     state_cache
+    │              │              │              │              │
+    │ 用户点击开始  │              │              │              │
+    │──启动scrcpy─>│              │              │              │
+    │              │ 录制中...     │              │              │
+    │<─返回成功────│              │              │              │
+    │              │              │              │              │
+    │ 前端轮询状态  │              │              │              │
+    │──读取缓存──────────────────────────────────────────────>│ (无变化)
+    │<────────────────────────────────────────────────────────│
+    │              │              │              │              │
+    │ 用户点击停止  │              │              │              │
+    │──terminate──>│              │              │              │
+    │<─进程退出────│              │              │              │
+    │              │              │              │              │
+    │──启动后处理──────────────>│              │              │
+    │<─返回成功────│              │              │              │
+    │              │              │ ffmpeg转码    │              │
+    │              │              │ pydub分割     │              │
+    │              │              │ 创建文件夹    │              │
+    │              │              │──update(0)──────────────────>│ 000001=0
+    │              │              │──update(0)──────────────────>│ 000002=0
+    │              │              │──update(0)──────────────────>│ 000003=0
+    │              │              │              │              │
+    │              │              │──启动转录────>│              │
+    │              │              │              │ update(6)───>│ 000001=6
+    │              │              │              │ whisper推理  │
+    │              │              │              │ 写original   │
+    │              │              │              │ update(2)───>│ 000001=2
+    │              │              │              │              │
+    │              │              │              │ update(6)───>│ 000002=6
+    │              │              │              │ whisper推理  │
+    │              │              │              │ update(2)───>│ 000002=2
+    │              │              │              │              │
+    │              │              │              │ 全部完成     │
+    │              │              │              │ 线程退出     │
+    │              │              │              │              │
+
+5.2 蒸馏流程时序
+
+  T0(主线程)                      T5(蒸馏)                     state_cache
+    │                                │                              │
+    │ 用户点击【开始蒸馏】            │                              │
+    │──启动蒸馏线程─────────────────>│                              │
+    │<─返回成功                      │                              │
+    │                                │                              │
+    │ 前端轮询蒸馏进度                │                              │
+    │──读取progress─────────────────────────────────────────────>│
+    │<───────────────────────────────────────────────────────────│
+    │                                │                              │
+    │                                │ 检查 state(000003)           │
+    │                                │──get_state──────────────────>│ 返回3
+    │                                │ update(7)───────────────────>│ 000003=7
+    │                                │ 读corrected.txt              │
+    │                                │ 调用distiller.py             │
+    │                                │ (等待Ollama响应)             │
+    │                                │ 写蒸馏结果文件               │
+    │                                │ update(4)───────────────────>│ 000003=4
+    │                                │                              │
+    │                                │ 检查 state(000004)           │
+    │                                │──get_state──────────────────>│ 返回3
+    │                                │ update(7)───────────────────>│ 000004=7
+    │                                │ 调用distiller.py             │
+    │                                │ 失败!                        │
+    │                                │ 重试一次...                  │
+    │                                │ 仍失败!                      │
+    │                                │ update(8,distill)───────────>│ 000004=8
+    │                                │                              │
+    │                                │ 全部完成                     │
+    │                                │ 线程退出                     │
+    │                                │                              │
+
+================================================================================
+六、线程启动与终止规范
+================================================================================
+
+6.1 线程启动
+
+  所有后台线程通过 threading.Thread 启动:
+
+  # 转录线程
+  transcription_thread = threading.Thread(
+      target=transcribe_worker,
+      args=(folder_ids,),
+      name="transcription-worker",
+      daemon=False  # 非守护线程，确保转录不被中途打断
+  )
+  transcription_thread.start()
+
+  # 蒸馏线程
+  distillation_thread = threading.Thread(
+      target=distill_worker,
+      args=(folder_ids, output_dir, prompt),
+      name="distillation-worker",
+      daemon=False
+  )
+  distillation_thread.start()
+
+  # 健康检查线程
+  health_thread = threading.Thread(
+      target=health_check_loop,
+      name="health-checker",
+      daemon=True  # 守护线程，随主进程退出
+  )
+  health_thread.start()
+
+6.2 线程终止
+
+  非守护线程 (T2+T3, T4, T5):
+  - 正常终止: 任务完成后自然退出
+  - 用户停止: 通过 Event/标志位通知线程退出
+  - 进程退出: 非守护线程会阻止进程退出，需确保线程可被终止
+
+  守护线程 (T6):
+  - 随主进程退出自动终止
+  - 不需要显式停止
+
+  停止转录:
+    # 设置停止标志
+    transcription_stop_event.set()
+    # 等待当前片段处理完成（不中断 whisper 推理）
+    transcription_thread.join(timeout=300)  # 最多等5分钟
+
+  停止蒸馏:
+    # 设置停止标志
+    distillation_stop_event.set()
+    # 等待当前片段蒸馏完成（不中断 Ollama 调用）
+    distillation_thread.join(timeout=120)  # 最多等2分钟
+
+6.3 线程状态查询
+
+  提供全局线程状态查询接口:
+
+  def get_thread_status() -> Dict[str, Any]:
+      return {
+          "recording": {
+              "active": recording_thread is not None and recording_thread.is_alive(),
+              "is_recording": recording_state.is_recording
+          },
+          "transcription": {
+              "active": transcription_thread is not None and transcription_thread.is_alive(),
+              "progress": transcription_progress
+          },
+          "distillation": {
+              "active": distillation_thread is not None and distillation_thread.is_alive(),
+              "progress": distillation_progress,
+              "paused": distillation_paused.is_set()
+          }
+      }
+
+================================================================================
+七、死锁预防
+================================================================================
+
+7.1 锁获取顺序
+
+  当一个线程需要获取多个锁时，必须按固定顺序获取:
+
+  顺序 1: state_service._lock (RLock)
+  顺序 2: recording_service._lock (Lock)
+  顺序 3: transcription_service._lock (Lock)
+  顺序 4: distillation_service._lock (Lock)
+
+  规则: 持有高顺序锁时不可再获取低顺序锁
+
+  实际场景:
+  - update_state: 仅需 state_service._lock → 无死锁风险
+  - 停止录制: 先 recording_service._lock → 再 state_service._lock → 合规
+  - 转录进度: 仅需 transcription_service._lock → 无死锁风险
+
+7.2 锁持有时间
+
+  - 尽量缩短锁持有时间
+  - 磁盘 IO 在锁内时，确保 IO 操作快速完成
+  - 禁止在锁内执行网络请求或长时间计算
+
+7.3 超时机制
+
+  - 线程 join 设置 timeout，避免永久等待
+  - subprocess 调用设置 timeout，避免子进程卡死
+
+7.4 线程中断
+
+  - Python 线程无法强制终止（无 Thread.kill()）
+  - 通过 Event/标志位通知线程自行退出
+  - 线程在循环中检查标志位，收到后清理并退出
+
+================================================================================
+八、异常处理与线程崩溃恢复
+================================================================================
+
+8.1 线程异常捕获
+
+  所有后台线程的 target 函数必须包含 try-except:
+
+  def transcribe_worker(folder_ids):
+      try:
+          # ... 转录逻辑
+      except Exception as e:
+          log_error(f"转录线程异常: {e}")
+          # 确保当前片段状态不卡在 6
+          if current_folder_id:
+              state_service.update_state(current_folder_id, 8, reason="transcribe")
+      finally:
+          transcription_running.clear()  # 清除运行标志
+
+8.2 线程崩溃后的状态修复
+
+  线程崩溃可能留下中间状态 (state=6 或 state=7):
+
+  修复时机: 系统重启时（init_cache 中的崩溃恢复逻辑）
+  - state=6 → 回退为 state=0
+  - state=7 → 回退为 state=3
+
+  运行时检测:
+  - 前端轮询时发现 transcription_running=False 但有 state=6 的片段
+  - 日志提示"检测到转录中断的片段，请重启服务或手动重试"
+
+8.3 子进程崩溃
+
+  scrcpy 子进程崩溃:
+  - 检测 proc.poll() 非 None
+  - 设置 is_recording=False
+  - 日志提示"录制进程意外退出"
+  - 前端显示错误，已录制部分保留
+
+  ffmpeg 子进程崩溃:
+  - subprocess.run 抛出 CalledProcessError
+  - 保留原始 MP4 文件
+  - 日志提示"音频转码失败"
+
+================================================================================
+九、开发自测清单
+================================================================================
+
+  □ state_cache 所有读写通过 state_service 接口，不直接操作字典
+  □ state_service 使用 threading.RLock 保护所有接口
+  □ get_all_states 返回字典副本（.copy()），不返回原始引用
+  □ update_state 先写磁盘再更新缓存，全过程在锁内
+  □ 转录线程每个片段处理前检查 state 是否仍为预期值
+  □ 蒸馏线程每个片段处理前检查 state 和暂停标志
+  □ 后台线程 target 函数包含 try-except-finally
+  □ finally 中清除线程运行标志
+  □ 线程 join 设置 timeout
+  □ subprocess 调用设置 timeout
+  □ tkinter 文件对话框在独立线程中执行，不阻塞 Flask 主线程
+  □ 锁获取顺序一致（state_service > recording_service > 其他）
+  □ 不在锁内执行网络请求或长时间计算
+  □ 健康检查线程设为 daemon=True
+  □ 转录/蒸馏线程设为 daemon=False
+  □ 线程崩溃后中间状态 (6/7) 可通过重启自动修复
+
+================================================================================
